@@ -525,7 +525,10 @@ struct GrowattSlotPrefs {
   uint16_t update_interval;   // seconds
   uint16_t slow_interval;     // seconds
   uint16_t nameplate_10va;    // configured nameplate, 10 VA units; 0 = unset
-  uint8_t reserved[10];
+  // Charge priority SOC plus one, so the zero a store written before the field
+  // existed carries reads as "unset" - take the default - not as "disabled".
+  uint8_t charge_priority_soc_p1;
+  uint8_t reserved[9];
 } __attribute__((packed));
 
 // Voltage / current / power triple, reused for grid phases, PV strings and
@@ -704,6 +707,16 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   float get_ups_load() const { return this->ups_load_pct_; }
   float get_ups_load_avg() const { return this->ups_load_avg_pct_; }
   float get_battery_soc() const { return this->battery_soc_pct_; }
+  // Below charge_priority_soc, while there is sun on the panels, a unit with a
+  // battery ranks after units without one and is only raised from PV it is not
+  // already sending out - never from the battery. 0 disables it.
+  bool charging_priority() const;
+  float pv_surplus() const;
+  uint8_t get_charge_priority_soc() const { return this->charge_priority_soc_; }
+  void apply_charge_priority_soc(float v);
+  void set_charge_priority_number(number::Number *n) {
+    this->charge_priority_num_ = n;
+  }
   float get_grid_power() const { return this->grid_power_w_; }
 
   void set_power_percent(uint8_t p) { this->power_percent_ = p > 100 ? 100 : p; }
@@ -1188,6 +1201,9 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   bool nameplate_read_{false};
   number::Number *nameplate_num_{nullptr};
   void adopt_nameplate_();
+  // SOC below which this unit's battery charges first; see charging_priority().
+  uint8_t charge_priority_soc_{50};
+  number::Number *charge_priority_num_{nullptr};
   number::Number *min_rate_num_{nullptr};
   number::Number *max_rate_num_{nullptr};
   number::Number *update_num_{nullptr};
@@ -1686,6 +1702,19 @@ class GrowattNameplateNumber : public number::Number {
   void control(float value) override {
     if (this->parent_ != nullptr)
       this->parent_->apply_nameplate(value);
+  }
+  GrowattInverter *parent_{nullptr};
+};
+
+// SOC below which this unit's battery charges first. See charging_priority().
+class GrowattChargePriorityNumber : public number::Number {
+ public:
+  void set_parent(GrowattInverter *p) { this->parent_ = p; }
+
+ protected:
+  void control(float value) override {
+    if (this->parent_ != nullptr)
+      this->parent_->apply_charge_priority_soc(value);
   }
   GrowattInverter *parent_{nullptr};
 };

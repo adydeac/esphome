@@ -78,6 +78,7 @@ CONF_OFFLINE_ACTION = "meter_offline_action"
 CONF_OFFLINE_HOLD = "meter_offline_hold"
 CONF_SAFE_RATE = "safe_power_rate"
 CONF_NAMEPLATE = "nameplate_power"
+CONF_CHARGE_PRIORITY_SOC = "charge_priority_soc"
 # Must match CONV_NAMES in growatt_inverter.cpp.
 CONVENTIONS = ["Auto", "Phase", "Line"]
 # kind indices must match RATE_* in growatt_inverter.cpp
@@ -152,6 +153,9 @@ GrowattOfflineActionSelect = ns.class_(
 )
 GrowattSafeRateNumber = ns.class_("GrowattSafeRateNumber", number.Number)
 GrowattNameplateNumber = ns.class_("GrowattNameplateNumber", number.Number)
+GrowattChargePriorityNumber = ns.class_(
+    "GrowattChargePriorityNumber", number.Number
+)
 GrowattRateNumber = ns.class_("GrowattRateNumber", number.Number)
 GrowattConventionSelect = ns.class_("GrowattConventionSelect", select.Select)
 GrowattInverterOptionSwitch = ns.class_(
@@ -693,6 +697,14 @@ def _inverter_schema():
         cv.Optional(CONF_NAMEPLATE): _box_number(
             GrowattNameplateNumber, icon="mdi:solar-power-variant",
             unit_of_measurement=UNIT_VOLT_AMPS,
+        ),
+        # Below this SOC, while there is sun, the battery charges first: the unit
+        # is raised only after units without a battery, and only from PV it is
+        # not already sending out. 50 % unless changed; 0 disables. Only has an
+        # effect on a unit with a battery.
+        cv.Optional(CONF_CHARGE_PRIORITY_SOC): _box_number(
+            GrowattChargePriorityNumber, icon="mdi:battery-charging-50",
+            unit_of_measurement=UNIT_PERCENT,
         ),
         **{
             cv.Optional(k): _box_number(
@@ -1298,6 +1310,14 @@ async def to_code(config):
             )
             cg.add(npnum.set_parent(inv))
             cg.add(inv.set_nameplate_number(npnum))
+
+        if CONF_CHARGE_PRIORITY_SOC in conf:
+            cpnum = await number.new_number(
+                conf[CONF_CHARGE_PRIORITY_SOC], min_value=0, max_value=100,
+                step=1
+            )
+            cg.add(cpnum.set_parent(inv))
+            cg.add(inv.set_charge_priority_number(cpnum))
 
         num = await number.new_number(
             conf[CONF_ADDRESS], min_value=0, max_value=254, step=1

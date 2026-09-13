@@ -954,10 +954,11 @@ void GrowattHub::control_power_() {
     }
     // Only where a battery was found, and only once it has been read: SOC is
     // what decides whether a storage unit can still produce after dark.
-    char soc[16] = "";
+    char soc[40] = "";
     if (inv->get_has_battery() && !std::isnan(inv->get_battery_soc()))
-      snprintf(soc, sizeof(soc), ", SOC %.0f%%", inv->get_battery_soc());
-    char summary[224];
+      snprintf(soc, sizeof(soc), ", SOC %.0f%%%s", inv->get_battery_soc(),
+               inv->charging_priority() ? " (charging first)" : "");
+    char summary[240];
     snprintf(summary, sizeof(summary),
              "%s, rate %u%% [%u..%u], injecting %.0f W%s, %s, "
              "derating %u (%s), can produce more %s, %+.0f W of room to grow",
@@ -1270,12 +1271,23 @@ void GrowattHub::control_power_() {
   // time, and only when nothing better is on offer. If the setpoint really is
   // the constraint the probe makes the unit clip, the estimate appears, and it
   // becomes a full candidate on its own.
+  //
+  // A unit whose battery is below its charge priority SOC, with sun on the
+  // panels, comes after all of that - after even a probe. Every watt it adds is
+  // taken from its own battery, while a unit without one adds from PV that would
+  // otherwise be curtailed, so the same import is covered at no cost to the
+  // charge. It stays a candidate for when nothing else can help, but only for
+  // the PV it is not already sending out: raised past that it would discharge,
+  // which is the opposite of what the threshold asks for.
   GrowattInverter *best = nullptr;
   size_t best_i = 0;
   float best_power = 0;
   GrowattInverter *probe = nullptr;
   size_t probe_i = 0;
   float probe_power = 0;
+  GrowattInverter *charging = nullptr;
+  size_t charging_i = 0;
+  float charging_power = 0;
 
   for (size_t i = 0; i < this->inverters_.size(); i++) {
     GrowattInverter *inv = this->inverters_[i];
@@ -1329,6 +1341,29 @@ void GrowattHub::control_power_() {
       continue;
     }
 
+    if (inv->charging_priority()) {
+      float surplus = inv->pv_surplus();
+      if (surplus <= this->import_threshold_) {
+        ESP_LOGD(TAG, "  slot %u: SOC %.0f%% below %u%%, no PV beyond its output "
+                 "to give, left to charge", (unsigned) i, inv->get_battery_soc(),
+                 inv->get_charge_priority_soc());
+        continue;
+      }
+      if (power > surplus) {
+        ESP_LOGD(TAG, "  slot %u: SOC %.0f%% below %u%%, %.0f W of grid room "
+                 "but only %.0f W of PV surplus", (unsigned) i,
+                 inv->get_battery_soc(), inv->get_charge_priority_soc(), power,
+                 surplus);
+        power = surplus;
+      }
+      if (charging == nullptr || power > charging_power) {
+        charging = inv;
+        charging_i = i;
+        charging_power = power;
+      }
+      continue;
+    }
+
     float room = inv->available_headroom();
     if (room <= 0) {
       if (!inv->probe_due(now, this->settle_ms_)) {
@@ -1364,11 +1399,32 @@ void GrowattHub::control_power_() {
     probing = true;
     probe->note_probe(now);
   }
+  bool from_surplus = false;
+  if (best == nullptr && charging != nullptr) {
+    best = charging;
+    best_i = charging_i;
+    best_power = charging_power;
+    from_surplus = true;
+  }
 
   if (best != nullptr) {
     float step = probing ? this->min_step_
                          : this->step_for_(best, best_power,
                                            this->increase_gain_);
+    // A surplus is a hard bound, not a target to be scaled: with a gain above
+    // one, or the minimum step on a small surplus, the proportional step would
+    // carry the setpoint past what PV can deliver and into the battery.
+    if (from_surplus && best->has_valid_normal_power()) {
+      float cap = floorf(best_power / best->get_normal_power() * 100.0f);
+      if (cap < 1.0f) {
+        ESP_LOGD(TAG, "  slot %u: %.0f W of PV surplus is under one percent of "
+                 "its nameplate, left to charge", (unsigned) best_i, best_power);
+        this->set_ctrl_state_("balanced");
+        return;
+      }
+      if (step > cap)
+        step = cap;
+    }
     // Close to the limit, creep. The proportional step is sized from a power
     // error, which says nothing about how much voltage headroom is left, and a
     // 20 % jump here simply lands back above the limit next cycle.
@@ -1409,7 +1465,10 @@ void GrowattHub::control_power_() {
         false, "%.0f W coverable by slot %u (%s)%s -> up %.1f%%, %.0f%% to %u%%",
         best_power, (unsigned) best_i,
         best->get_phases() >= 3 ? "three phase" : "single phase",
-        probing ? ", probing for its limit" : "", step,
+        probing        ? ", probing for its limit"
+        : from_surplus ? ", from PV surplus only, battery charging first"
+                       : "",
+        step,
         from, best->get_power_percent());
     this->set_ctrl_state_(probing ? "probing for headroom"
                                   : "raising to cover import");

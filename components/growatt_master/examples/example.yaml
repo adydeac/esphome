@@ -608,6 +608,9 @@ growatt_master:
         name: "Growatt02 Safe Power Rate"
       nameplate_power:
         name: "Growatt02 Nameplate Power"
+      # Below this SOC, while there is sun, the battery charges first.
+      charge_priority_soc:
+        name: "Growatt02 Charge Priority SOC"
       grid_active_power:
         name: "Growatt02 Grid Active Power"
       battery_soc:

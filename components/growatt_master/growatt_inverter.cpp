@@ -274,6 +274,8 @@ void GrowattInverter::setup() {
       // Zero in a store written before the field existed, which reads as unset.
       if (p.nameplate_10va >= 50 && p.nameplate_10va <= 10000)
         this->cfg_nameplate_va_ = (uint32_t) p.nameplate_10va * 10;
+      if (p.charge_priority_soc_p1 >= 1 && p.charge_priority_soc_p1 <= 101)
+        this->charge_priority_soc_ = p.charge_priority_soc_p1 - 1;
       ESP_LOGI(TAG,
                "slot %u: restored addr=%u phases=%d strings=%d wired=L%u safe=%u%%",
                this->slot_index_, p.address, p.cfg_phases, p.cfg_strings,
@@ -290,6 +292,8 @@ void GrowattInverter::setup() {
   }
   if (this->nameplate_num_ != nullptr)
     this->nameplate_num_->publish_state(this->cfg_nameplate_va_);
+  if (this->charge_priority_num_ != nullptr)
+    this->charge_priority_num_->publish_state(this->charge_priority_soc_);
   if (this->safe_rate_num_ != nullptr)
     this->safe_rate_num_->publish_state(this->safe_power_rate_);
   if (this->min_rate_num_ != nullptr)
@@ -339,6 +343,7 @@ void GrowattInverter::save_prefs_() {
   p.update_interval = (uint16_t) (this->get_update_interval() / 1000);
   p.slow_interval = (uint16_t) (this->slow_interval_ / 1000);
   p.nameplate_10va = (uint16_t) (this->cfg_nameplate_va_ / 10);
+  p.charge_priority_soc_p1 = this->charge_priority_soc_ + 1;
   this->pref_.save(&p);
 }
 
@@ -1896,6 +1901,69 @@ void GrowattInverter::apply_nameplate(float v) {
   this->normal_power_valid_ = va > 0;
   ESP_LOGI(TAG, "slot %u: configured nameplate %u VA", this->slot_index_,
            (unsigned) va);
+}
+
+// Only while there is sun to charge from. After dark the battery is all the
+// unit has to give, and holding it back would only move the evening's load
+// onto the grid - so below the threshold at night it behaves as it always has,
+// down to its own discharge floor.
+bool GrowattInverter::charging_priority() const {
+  if (this->charge_priority_soc_ == 0 || !this->caps_.has_battery)
+    return false;
+  if (std::isnan(this->battery_soc_pct_) ||
+      this->battery_soc_pct_ >= this->charge_priority_soc_)
+    return false;
+  return !std::isnan(this->pv_power_w_) && this->pv_power_w_ >= MIN_PV_POWER_W;
+}
+
+// Share of PV input that reaches the AC side. Without it the surplus below
+// would count conversion losses as power still available, and a unit raised by
+// the full difference would make up the shortfall from its battery - the one
+// thing charging priority exists to prevent.
+static const float PV_TO_AC = 0.95f;
+
+// PV the unit is taking in but not sending out. On a unit with a battery that
+// is what is flowing into it, measured directly, so unlike available_headroom()
+// it needs no capability estimate.
+//
+// Bounded by setpoint, not only by output, because the setpoint is what gets
+// raised. A unit allowed 3540 W and delivering 1207 W is not held back by us:
+// if its PV is below that allowance, raising the setpoint further can only
+// authorise the battery. So the room is what PV alone could deliver, capped by
+// the rate ceiling, minus what the setpoint already allows.
+float GrowattInverter::pv_surplus() const {
+  if (std::isnan(this->pv_power_w_) || std::isnan(this->grid_power_w_))
+    return 0.0f;
+  float pv_ac = this->pv_power_w_ * PV_TO_AC;
+  float s = pv_ac - this->grid_power_w_;
+  if (s <= 0)
+    return 0.0f;
+  if (this->normal_power_valid_) {
+    float ceiling = this->normal_power_va_ * this->max_power_rate_ / 100.0f;
+    if (pv_ac > ceiling)
+      pv_ac = ceiling;
+    float allowed = this->normal_power_va_ * this->power_percent_ / 100.0f;
+    float r = pv_ac - allowed;
+    if (r <= 0)
+      return 0.0f;
+    if (s > r)
+      s = r;
+  }
+  return s;
+}
+
+void GrowattInverter::apply_charge_priority_soc(float v) {
+  long r = lroundf(v);
+  if (r < 0)
+    r = 0;
+  if (r > 100)
+    r = 100;
+  this->charge_priority_soc_ = (uint8_t) r;
+  this->save_prefs_();
+  if (this->charge_priority_num_ != nullptr)
+    this->charge_priority_num_->publish_state(this->charge_priority_soc_);
+  ESP_LOGI(TAG, "slot %u: battery charges first below %u%% SOC%s",
+           this->slot_index_, (unsigned) r, r == 0 ? " (disabled)" : "");
 }
 
 bool GrowattInverter::can_produce_more() const {

@@ -415,7 +415,8 @@ addressed individually. The only way out is one device on the bus at a time.
 
 Three structures, one per class, each under its own key: `growatt_hub_settings`
 holds the thresholds and the offline action, `growatt_slot_N` the address, phase
-and string overrides, wiring, safe rate and configured nameplate, and
+and string overrides, wiring, safe rate, configured nameplate and charge
+priority SOC, and
 `growatt_meter_N` the address
 and model. Nothing else is stored.
 
@@ -462,7 +463,8 @@ a change into the member. `update_interval` needs more than that: a
 `PollingComponent` will not notice a new interval, so the poller is stopped,
 retimed and started again.
 
-Per inverter: min and max power rate, safe rate, nameplate, both poll intervals, voltage
+Per inverter: min and max power rate, safe rate, nameplate, charge priority SOC,
+both poll intervals, voltage
 convention, automatic protection limits, EEPROM setting memory. Per meter: both
 poll intervals.
 
@@ -746,6 +748,31 @@ Three rules that came out of watching it misbehave:
   SOC is above the Grid First stop SOC.
 - **Raising output raises voltage**, so an inverter on a phase already near the
   high limit is skipped rather than pushed further.
+- **A battery below its charge priority SOC charges first.** Nothing in the
+  increase pass used to know about batteries: it raised whichever unit could
+  absorb the most, and storage units won that comparison on capability
+  estimates ratcheted up to their nameplate, while a grid tie unit without an
+  estimate was only ever a probe. So batteries at 12 % sat at 60-80 % rate at
+  midday covering the import, and every watt they added came out of their own
+  charge. Now, per inverter and 50 % by default, a unit below
+  `charge_priority_soc` with sun on the panels ranks after every other
+  candidate, probes included, and is raised only by its PV surplus - PV in,
+  times 0.95 for conversion, minus AC out, which on a storage unit is the power
+  flowing into the battery, measured rather than estimated. Past that it would
+  discharge. The bound is on the setpoint as well as on output: a unit allowed
+  3540 W and delivering 1207 W is not held back by us, and if its PV is below
+  that allowance, raising it further can only authorise the battery. So the
+  room is what PV alone could deliver minus what the setpoint already allows,
+  and the step is capped at that room in percent of nameplate, whatever the
+  gain. After dark the rule stops applying, because the battery is then
+  all the unit has and holding it back only moves the evening's load onto the
+  grid.
+
+  It is stored as the SOC plus one, because a slot store written before the
+  field existed reads zero there, and zero has to mean "take the default" rather
+  than "disabled". It does not bring the storage units down on its own: that is
+  the hand-over trade still to be built, modelled on the rebalance pass and
+  bounded by what the units without a battery can prove they can absorb.
 
 Rebalancing is the last resort and runs after the increase pass on purpose.
 When nothing can be raised, it is usually a three phase unit pinned by whichever
