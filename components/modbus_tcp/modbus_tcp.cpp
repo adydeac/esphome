@@ -24,11 +24,13 @@ void ModbusTcpClientHub::setup() {
   // property of a silent line between characters, which TCP does not have -
   // frames arrive whole or not at all - so zero is the honest value. It also
   // keeps timeout_() from ever declaring a partial response stale.
-  this->frame_delay_ms_ = 0;
-  this->long_rx_buffer_delay_ms_ = 0;
+  this->frame_delay_us_ = 0;
+  this->long_rx_buffer_delay_us_ = 0;
+  // Modbus::setup() would also derive the UART's receive detection latency; zero here.
+  this->rx_detect_latency_us_ = 0;
   // Turnaround is an RS-485 courtesy to slaves sharing one pair. Nothing here
   // shares anything, and leaving it set would only slow the link down.
-  this->turnaround_delay_ms_ = 0;
+  this->turnaround_delay_us_ = 0;
   this->staging_.reserve(modbus::MAX_FRAME_SIZE);
 }
 
@@ -164,7 +166,7 @@ bool ModbusTcpClientHub::tx_blocked() {
   // Upstream's conditions minus the UART one: still a single frame in flight,
   // still nothing sent while a response sits half-parsed.
   return this->waiting_for_response_ || !this->rx_buffer_.empty() ||
-         this->tx_delay_remaining() > modbus::MODBUS_TX_MAX_DELAY_MS;
+         this->tx_delay_remaining() > modbus::MODBUS_TX_MAX_DELAY_US;
 }
 
 bool ModbusTcpClientHub::timeout_() {
@@ -222,7 +224,9 @@ bool ModbusTcpClientHub::send_frame_(const modbus::ModbusFrame &frame) {
 
   this->pending_transaction_id_ = tid;
   this->have_pending_ = true;
-  this->last_send_ = millis();
+  // Hub timestamps are micros()-based: the send-wait watchdog compares
+  // last_receive_check_ - last_send_ against send_wait_time_us_.
+  this->last_send_ = micros();
   // Consumed by tx_delay_remaining() to model how long an RTU frame occupies the
   // line. A TCP frame occupies nothing once written.
   this->last_send_tx_offset_ = 0;
@@ -233,7 +237,7 @@ bool ModbusTcpClientHub::send_frame_(const modbus::ModbusFrame &frame) {
 }
 
 void ModbusTcpClientHub::receive_bytes_() {
-  this->last_receive_check_ = millis();
+  this->last_receive_check_ = micros();
   if (this->state_ != State::CONNECTED || this->sock_ == nullptr)
     return;
   if (!this->drain_socket_())
@@ -320,7 +324,7 @@ void ModbusTcpClientHub::deliver_frame_(const uint8_t *mbap, uint16_t total_len)
   out[pdu_len + 1] = crc & 0xFF;
   out[pdu_len + 2] = crc >> 8;
 
-  ESP_LOGV(TAG, "Read TID 0x%04X unit %u, %" PRIu32 "ms after send: %s", tid, unit, millis() - this->last_send_,
+  ESP_LOGV(TAG, "Read TID 0x%04X unit %u, %" PRIu32 "us after send: %s", tid, unit, micros() - this->last_send_,
            format_hex_pretty(pdu, pdu_len).c_str());
 }
 
@@ -328,9 +332,9 @@ void ModbusTcpClientHub::dump_config() {
   ESP_LOGCONFIG(TAG,
                 "Modbus TCP:\n"
                 "  Host: %s:%u\n"
-                "  Send Wait Time: %ums\n"
+                "  Send Wait Time: %" PRIu32 "ms\n"
                 "  Reconnect Interval: %" PRIu32 "ms",
-                this->host_.c_str(), this->port_, this->send_wait_time_, this->reconnect_interval_);
+                this->host_.c_str(), this->port_, this->send_wait_time_us_ / 1000, this->reconnect_interval_);
 }
 
 }  // namespace modbus_tcp

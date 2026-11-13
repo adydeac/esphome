@@ -71,9 +71,17 @@ exist in `rx_buffer_` by construction. There is also nothing to measure — TCP 
 no inter-character silence, which is the only thing upstream's version times.
 
 **`setup()` deliberately does not call `Modbus::setup()`.** That derives the RTU
-inter-frame delay from the UART baud rate. `frame_delay_ms_`,
-`long_rx_buffer_delay_ms_` and `turnaround_delay_ms_` are all set to zero — the
-honest values for a link with no shared pair and no silence between characters.
+inter-frame delay from the UART baud rate. `frame_delay_us_`,
+`long_rx_buffer_delay_us_`, `turnaround_delay_us_` and `rx_detect_latency_us_` are
+all set to zero — the honest values for a link with no shared pair and no silence
+between characters.
+
+**Hub timestamps are `micros()`.** Since ESPHome 2026.10 every timestamp and
+duration in the hub is in microseconds (`last_send_`, `last_receive_check_`,
+`send_wait_time_us_`, `MODBUS_TX_MAX_DELAY_US`). `send_frame_()` and
+`receive_bytes_()` stamp `last_send_` / `last_receive_check_` with `micros()`; a
+`millis()` stamp still compiles but makes the send-wait watchdog wait 1000 times
+longer, so a silent unit would hold the link for half an hour.
 
 ## Connect completion detection
 

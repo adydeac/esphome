@@ -55,7 +55,13 @@ external_components:
 
 ## Re-vendoring
 
-`../../vendor_modbus.sh [git-ref]` — defaults to `dev`.
+`../../vendor_modbus.sh [git-ref]` — defaults to the version of the installed
+`esphome` package (else `dev`). A branch or a tag (`2026.10.2`) both work.
+
+The copy must match the ESPHome that builds it. It replaces the core component,
+so a copy from another version can reference constants or helpers that version
+does not have: 2026.10 removed `CONF_DISABLE_CRC` from `esphome.const`, and the
+copy vendored from an older tree stopped importing.
 
 The script fetches upstream, copies the folder, and applies the three
 substitutions. Each one:
@@ -68,8 +74,8 @@ That failure mode is the point. A silent partial patch would produce a copy that
 still compiles but no longer has the seam, and the first symptom would be a
 crash on a live node.
 
-Run it on every ESPHome update. This project tracks `dev` unpinned with weekly
-auto-updates, so this is a recurring chore, not a one-off.
+Run it on every ESPHome update, from an environment with that ESPHome installed,
+so the default ref is the right one. This is a recurring chore, not a one-off.
 
 ## If the patch stops applying
 
