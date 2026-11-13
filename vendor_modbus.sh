@@ -6,24 +6,36 @@
 # If either substitution stops matching, the script fails loudly rather than
 # producing a copy that silently no longer has the seam.
 #
-# Usage:  ./vendor_modbus.sh [git-ref]     (default: dev)
+# The copy must match the ESPHome that builds it: the vendored modbus replaces the core
+# one, so a copy from another version can import constants or helpers that version does
+# not have (2026.10 removed CONF_DISABLE_CRC from esphome.const and broke the old copy).
+#
+# Usage:  ./vendor_modbus.sh [git-ref]
+#         git-ref: branch or tag, e.g. dev or 2026.10.2
+#         default: the version of the installed esphome package, else dev
 set -euo pipefail
 
-REF="${1:-dev}"
+INSTALLED="$(python3 -c 'import esphome.const as c; print(c.__version__)' 2>/dev/null || true)"
+REF="${1:-${INSTALLED:-dev}}"
 DEST="$(cd "$(dirname "$0")" && pwd)/components/modbus"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "Fetching esphome@${REF} ..."
-curl -sSL "https://codeload.github.com/esphome/esphome/tar.gz/refs/heads/${REF}" \
+# codeload resolves a plain ref to a branch or a tag
+curl -fsSL "https://codeload.github.com/esphome/esphome/tar.gz/${REF}" \
   | tar xz -C "$TMP" --wildcards '*/esphome/components/modbus/*'
 
 SRC="$(find "$TMP" -type d -path '*/esphome/components/modbus' | head -1)"
 [ -d "$SRC" ] || { echo "modbus component not found in tarball" >&2; exit 1; }
 
+# Keep our own notes (PATCH.md) across the refresh; everything else is upstream
+NOTES="$TMP/PATCH.md"
+[ -f "$DEST/PATCH.md" ] && cp "$DEST/PATCH.md" "$NOTES"
 rm -rf "$DEST"
 mkdir -p "$(dirname "$DEST")"
 cp -r "$SRC" "$DEST"
+[ -f "$NOTES" ] && cp "$NOTES" "$DEST/PATCH.md"
 
 patch_line() {
   local file="$1" from="$2" to="$3"
