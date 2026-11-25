@@ -119,6 +119,22 @@ static const uint8_t HO_FW_BUILD = 82;         // 82..87 ASCII
 static const uint8_t HO_FW_BUILD_CNT = 6;
 static const uint8_t HO_MODBUS_VER = 88;
 static const uint8_t HO_PF_MODEL = 89;
+// Factory grid protection (Protocol II v1.24, holding 56..80), in the unit's own
+// convention like 52/53: 0.1 V. Read with the first holding group.
+static const uint8_t HO_GRID_V_LOW2 = 56;
+static const uint8_t HO_GRID_V_HIGH2 = 57;
+static const uint8_t HO_GRID_V_LOW3 = 60;
+static const uint8_t HO_GRID_V_HIGH3 = 61;
+static const uint8_t HO_GRID_V_LOW_C = 64;   // reconnect window
+static const uint8_t HO_GRID_V_HIGH_C = 65;
+static const uint8_t HO_GRID_V_10MIN = 80;   // 10 minute mean limit
+static const uint8_t HO_QV_V1S = 93;         // Q(V) curve 93..96
+static const uint8_t HO_QV_V2L = 96;
+static const uint16_t PF_MODEL_QV = 6;
+// Flag register: bit 1 clears the faults that otherwise need a power cycle
+static const uint16_t HO_DEBUG_FLAG = 610;
+static const uint16_t DEBUG_FLAG_CLEAR_FAULTS = 0x0002;
+static const uint16_t FAULT_AC_V_OUTRANGE = 300;
 static const uint8_t HO_EXPORT_LIMIT_EN = 122;
 static const uint8_t HO_EXPORT_LIMIT_RATE = 123;
 static const uint8_t HO_TRACKER_MODEL = 124;
@@ -837,11 +853,29 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
     return i < 3 ? this->ac_voltage_[i] : NAN;
   }
 
-  // Protection limits the controller wants written, in volts. They are applied
-  // once identification has revealed the voltage convention, and only when the
-  // registers hold something different.
-  void set_protection_targets(float phase_low, float phase_high, float line_low,
-                              float line_high, uint16_t restart_delay_s);
+  // Restart delay the controller wants in holding 19. Applied with the
+  // protection limits, only when the register holds something different.
+  void set_restart_delay_target(uint16_t restart_delay_s);
+  // Distance the controller keeps from the unit's own protection, in phase
+  // volts; converted to line volts for a unit that works in line terms.
+  void set_voltage_margin(float phase_v) { this->voltage_margin_ = phase_v; }
+
+  // How close this unit is to its own protection, in volts, negative when over.
+  // With the factory limits known (holding 56..80) the tighter of two tests:
+  // the instantaneous voltage against the stage 2/3 trip level, and the
+  // 10 minute mean against the 10 minute limit, each less the margin. Without
+  // them, the hub thresholds the controller was given.
+  struct VoltageHeadroom {
+    float headroom{NAN};  // limit - value, volts
+    float value{NAN};     // what was compared
+    float limit{NAN};     // what it was compared against, margin included
+    bool line{false};     // line to line volts rather than phase
+    bool mean{false};     // the 10 minute mean rather than the instantaneous
+    bool factory{false};  // limit from the unit's own protection registers
+  };
+  VoltageHeadroom voltage_headroom(float hub_phase_limit,
+                                   float hub_line_limit) const;
+  bool factory_limits_known() const { return this->factory_known_; }
 
   // What the inverter reports it is actually doing, used by the controller to
   // tell "cannot go higher" apart from "has not been asked to".
@@ -1095,6 +1129,15 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   void publish_derived_();
   void publish_settings_();
   void apply_protection_limits_();
+  // Voltage this unit's protection acts on, in its own convention: line to line
+  // for a unit that reports_line_voltage(), phase otherwise. NAN if unmeasured.
+  float protection_voltage_(bool line) const;
+  void track_protection_voltage_();
+  float protection_mean10_() const;
+  void parse_factory_protection_(std::span<const uint16_t> data);
+  // Fault 300 (AC voltage out of range) that outlives its cause: clear it, and
+  // power cycle the unit if clearing alone does not bring it back.
+  void supervise_ac_fault_();
   /// Whether the phase/line question has an answer yet. A forced convention is
   /// always an answer; auto has one only once a live block has been read,
   /// because the detection works by looking at measured voltages and an
@@ -1241,11 +1284,40 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   bool protection_applied_{false};
   // One deferral notice per identification run, not one per update cycle.
   bool protection_deferred_logged_{false};
-  float tgt_phase_low_{0};
-  float tgt_phase_high_{0};
-  float tgt_line_low_{0};
-  float tgt_line_high_{0};
   uint16_t tgt_restart_delay_{0};
+  float voltage_margin_{2.0f};
+
+  // Factory protection read at identification, raw 0.1 V in the unit's own
+  // convention. Zero means the register is not implemented on this model.
+  bool factory_known_{false};
+  uint16_t fac_trip_low_{0};    // max of stage 2/3 low
+  uint16_t fac_trip_high_{0};   // min of stage 2/3 high
+  uint16_t fac_conn_low_{0};    // reconnect window
+  uint16_t fac_conn_high_{0};
+  uint16_t fac_10min_{0};       // 10 minute mean limit
+  bool qv_curve_known_{false};
+  uint16_t pf_model_raw_{0};
+  uint16_t onoff_raw_{1};       // holding 0 as identification found it
+
+  // 10 minute mean of protection_voltage_(), as ten one minute buckets
+  static const uint8_t MEAN_BUCKETS = 10;
+  float mean_sum_[MEAN_BUCKETS]{};
+  uint16_t mean_cnt_[MEAN_BUCKETS]{};
+  uint8_t mean_idx_{0};
+  uint32_t mean_bucket_start_{0};
+
+  // fault 300 supervision
+  uint16_t fault_val_{0};
+  uint32_t fault_ok_since_{0};    // voltages back inside the reconnect window
+  uint8_t fault_stage_{0};        // 0 idle, 1 cleared, 2 switched off
+  uint32_t fault_stage_at_{0};
+  uint32_t fault_next_try_{0};
+  uint32_t fault_backoff_ms_{60000};
+  // Power cycles in the current fault episode. A MID 40K was seen to stay in
+  // fault 300 through every restart, and holding 0 may well be EEPROM backed,
+  // so the attempts stop here until the fault clears on its own.
+  uint8_t fault_cycles_{0};
+  static const uint8_t FAULT_MAX_CYCLES = 2;
 
   bool dump_active_{false};
   uint8_t dump_range_{0};

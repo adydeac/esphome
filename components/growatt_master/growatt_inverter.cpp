@@ -724,6 +724,7 @@ void GrowattInverter::update() {
   // A hub threshold changed since we last wrote the trip limits.
   if (!this->protection_applied_)
     this->apply_protection_limits_();
+  this->supervise_ac_fault_();
   this->start_poll_();
 }
 
@@ -1167,6 +1168,10 @@ void GrowattInverter::parse_device_info_(std::span<const uint16_t> data) {
   // Register backed selects and switches that live in the first holding group
   this->publish_reg_entities_(data, HOLD_BASE, FIRST_GROUP_CNT);
 
+  this->onoff_raw_ = reg16(data, HO_ONOFF);
+  this->pf_model_raw_ = reg16(data, HO_PF_MODEL);
+  this->parse_factory_protection_(data);
+
   // Writing the power rate every few seconds would wear the EEPROM out if the
   // inverter is set to remember it. Clearing holding 2 makes those writes
   // volatile instead.
@@ -1314,6 +1319,8 @@ void GrowattInverter::parse_fast_main_(std::span<const uint16_t> data) {
 
   pub2(this->energy_today_, data, IN_E_TODAY, ONE_DEC);
   pub2(this->energy_total_, data, IN_E_TOTAL, ONE_DEC);
+
+  this->track_protection_voltage_();
 }
 
 // Fast status block, input 101..105. Small on purpose: it runs on every cycle
@@ -1335,6 +1342,7 @@ void GrowattInverter::parse_fast_status_(std::span<const uint16_t> data) {
   pub_text(this->derating_ts_, derating_text(this->derating_val_));
 
   uint16_t fault = reg16(data, 4);  // 105
+  this->fault_val_ = fault;
   pub_val(this->fault_code_, fault);
   pub_text(this->fault_ts_, fault_text(fault));
 }
@@ -2066,26 +2074,13 @@ bool GrowattInverter::reports_line_voltage() const {
   return false;
 }
 
-void GrowattInverter::set_protection_targets(float phase_low, float phase_high,
-                                             float line_low, float line_high,
-                                             uint16_t restart_delay_s) {
-  bool changed = phase_low != this->tgt_phase_low_ ||
-                 phase_high != this->tgt_phase_high_ ||
-                 line_low != this->tgt_line_low_ ||
-                 line_high != this->tgt_line_high_ ||
-                 restart_delay_s != this->tgt_restart_delay_;
-  this->tgt_phase_low_ = phase_low;
-  this->tgt_phase_high_ = phase_high;
-  this->tgt_line_low_ = line_low;
-  this->tgt_line_high_ = line_high;
-  this->tgt_restart_delay_ = restart_delay_s;
-  if (changed)
-    this->protection_applied_ = false;  // re-apply with the new targets
+void GrowattInverter::set_restart_delay_target(uint16_t restart_delay_s) {
+  if (restart_delay_s != this->tgt_restart_delay_) {
+    this->tgt_restart_delay_ = restart_delay_s;
+    this->protection_applied_ = false;  // re-apply with the new target
+  }
 }
 
-// Widening the inverter's own trip thresholds beyond the range the controller
-// reacts to leaves room to intervene before the hardware disconnects, which
-// would otherwise cost minutes of production while it waits to reconnect.
 bool GrowattInverter::convention_known_() const {
   if (this->cfg_convention_ != CONV_AUTO)
     return true;
@@ -2095,75 +2090,62 @@ bool GrowattInverter::convention_known_() const {
   return false;
 }
 
+// The unit's own protection is what has to be respected: the factory set its
+// trip stages, reconnect window and 10 minute limit for this grid, and the
+// controller keeps a margin from them instead of moving them. Stage 1 (52/53) is
+// the one this component used to widen from guessed hub thresholds; it is now
+// brought back in line with stages 2/3. Q(V) is enabled when the factory curve
+// is there, so the unit absorbs reactive power and lowers its own terminal
+// voltage before it gets near a trip.
 void GrowattInverter::apply_protection_limits_() {
   if (!this->auto_protection_ || this->protection_applied_)
     return;
-  if (this->tgt_phase_low_ <= 0 || this->tgt_phase_high_ <= 0)
-    return;
 
   // Trip thresholds are the one thing written here that the inverter acts on
-  // without us: get them wrong and the unit either disconnects from a healthy
-  // grid or rides through a sick one, and it keeps doing so after this
-  // component is gone. So they are only written from an identification that
-  // learned something, and only once the phase/line question has an answer.
-  //
-  // An incomplete run still reaches IDENT_DONE - it has to, or the slot would
-  // never be polled - so step_ alone was never the right test. And on auto
-  // convention the detection reads measured voltages, so a slot with nothing
-  // measured yet looks exactly like a phase convention unit and would be
-  // written 253 V where a line convention unit wants 438 V.
-  //
-  // Not writing is the safe direction. The inverter keeps whatever its
-  // installer or the factory left, which is a defensible setting; a guessed
-  // one is not. begin_identification_() clears protection_applied_, so a later
-  // run that does succeed applies them without anything else having to
-  // remember.
-  const char *why = nullptr;
-  if (!this->ident_trusted())
-    why = "identification did not complete";
-  else if (!this->convention_known_())
-    why = "no AC voltage measured yet";
-  if (why != nullptr) {
+  // without us, so they are only written from an identification that learned
+  // something. Not writing is the safe direction: the inverter keeps whatever
+  // is there. begin_identification_() clears protection_applied_, so a later
+  // run that does succeed applies them without anything else remembering.
+  if (!this->ident_trusted()) {
     if (!this->protection_deferred_logged_) {
       this->protection_deferred_logged_ = true;
-      ESP_LOGW(TAG, "slot %u: not writing grid protection limits, %s",
-               this->slot_index_, why);
+      ESP_LOGW(TAG, "slot %u: not writing grid protection limits, "
+               "identification did not complete", this->slot_index_);
     }
     return;
   }
 
-  bool line = this->reports_line_voltage();
-  float low = line ? this->tgt_line_low_ : this->tgt_phase_low_;
-  float high = line ? this->tgt_line_high_ : this->tgt_phase_high_;
-  if (low <= 0 || high <= 0)
-    return;
-
-  ESP_LOGI(TAG,
-           "slot %u: using %s limits (%s), Vac %.0f/%.0f/%.0f, "
-           "line %.0f/%.0f/%.0f",
-           this->slot_index_, line ? "line" : "phase",
-           this->cfg_convention_ == CONV_AUTO ? "detected" : "forced",
-           this->ac_voltage_[0], this->ac_voltage_[1], this->ac_voltage_[2],
-           this->ac_line_voltage_[0], this->ac_line_voltage_[1],
-           this->ac_line_voltage_[2]);
-
-  uint16_t raw_low = (uint16_t) lroundf(low * 10.0f);
-  uint16_t raw_high = (uint16_t) lroundf(high * 10.0f);
-
-  if (this->settings_[SET_GRID_V_LOW] != raw_low) {
-    ESP_LOGI(TAG, "slot %u: grid low limit %.1f -> %.1f V (%s convention)",
-             this->slot_index_, this->settings_[SET_GRID_V_LOW] * 0.1f, low,
-             line ? "line" : "phase");
-    this->settings_[SET_GRID_V_LOW] = raw_low;
-    this->queue_write_(CMD_WRITE_SINGLE, HO_GRID_V_LOW, &raw_low, 1);
+  if (this->factory_known_) {
+    if (this->settings_[SET_GRID_V_LOW] != this->fac_trip_low_) {
+      ESP_LOGI(TAG, "slot %u: grid low limit %.1f -> %.1f V (factory stage 2/3)",
+               this->slot_index_, this->settings_[SET_GRID_V_LOW] * 0.1f,
+               this->fac_trip_low_ * 0.1f);
+      this->settings_[SET_GRID_V_LOW] = this->fac_trip_low_;
+      uint16_t v = this->fac_trip_low_;
+      this->queue_write_(CMD_WRITE_SINGLE, HO_GRID_V_LOW, &v, 1);
+    }
+    if (this->settings_[SET_GRID_V_HIGH] != this->fac_trip_high_) {
+      ESP_LOGI(TAG, "slot %u: grid high limit %.1f -> %.1f V (factory stage 2/3)",
+               this->slot_index_, this->settings_[SET_GRID_V_HIGH] * 0.1f,
+               this->fac_trip_high_ * 0.1f);
+      this->settings_[SET_GRID_V_HIGH] = this->fac_trip_high_;
+      uint16_t v = this->fac_trip_high_;
+      this->queue_write_(CMD_WRITE_SINGLE, HO_GRID_V_HIGH, &v, 1);
+    }
+  } else {
+    ESP_LOGW(TAG, "slot %u: no factory protection stages (holding 56..61 read "
+             "zero), leaving 52/53 at %.1f / %.1f V",
+             this->slot_index_, this->settings_[SET_GRID_V_LOW] * 0.1f,
+             this->settings_[SET_GRID_V_HIGH] * 0.1f);
   }
-  if (this->settings_[SET_GRID_V_HIGH] != raw_high) {
-    ESP_LOGI(TAG, "slot %u: grid high limit %.1f -> %.1f V (%s convention)",
-             this->slot_index_, this->settings_[SET_GRID_V_HIGH] * 0.1f, high,
-             line ? "line" : "phase");
-    this->settings_[SET_GRID_V_HIGH] = raw_high;
-    this->queue_write_(CMD_WRITE_SINGLE, HO_GRID_V_HIGH, &raw_high, 1);
+
+  if (this->qv_curve_known_ && this->pf_model_raw_ != PF_MODEL_QV) {
+    ESP_LOGI(TAG, "slot %u: reactive power mode %u -> %u (Q(V), factory curve)",
+             this->slot_index_, this->pf_model_raw_, PF_MODEL_QV);
+    this->pf_model_raw_ = PF_MODEL_QV;
+    this->write_register(HO_PF_MODEL, PF_MODEL_QV);
   }
+
   if (this->tgt_restart_delay_ > 0 &&
       this->settings_[SET_RESTART_DELAY] != this->tgt_restart_delay_) {
     ESP_LOGI(TAG, "slot %u: restart delay %u -> %u s", this->slot_index_,
@@ -2175,6 +2157,206 @@ void GrowattInverter::apply_protection_limits_() {
 
   this->protection_applied_ = true;
   this->publish_settings_();
+}
+
+void GrowattInverter::parse_factory_protection_(std::span<const uint16_t> data) {
+  const uint16_t lo2 = reg16(data, HO_GRID_V_LOW2), hi2 = reg16(data, HO_GRID_V_HIGH2);
+  const uint16_t lo3 = reg16(data, HO_GRID_V_LOW3), hi3 = reg16(data, HO_GRID_V_HIGH3);
+  // Stage 2 and 3 are both trip levels with different delays; the tighter one
+  // wins. A stage reading zero is not implemented and does not count.
+  uint16_t lo = std::max(lo2, lo3);
+  uint16_t hi = (hi2 && hi3) ? std::min(hi2, hi3) : std::max(hi2, hi3);
+  this->factory_known_ = lo > 0 && hi > lo;
+  this->fac_trip_low_ = this->factory_known_ ? lo : 0;
+  this->fac_trip_high_ = this->factory_known_ ? hi : 0;
+  this->fac_conn_low_ = reg16(data, HO_GRID_V_LOW_C);
+  this->fac_conn_high_ = reg16(data, HO_GRID_V_HIGH_C);
+  this->fac_10min_ = reg16(data, HO_GRID_V_10MIN);
+  bool qv = true;
+  for (uint8_t a = HO_QV_V1S; a <= HO_QV_V2L; a++)
+    qv = qv && reg16(data, a) != 0;
+  this->qv_curve_known_ = qv;
+  ESP_LOGI(TAG,
+           "slot %u: factory protection trip %.1f..%.1f V, reconnect %.1f..%.1f "
+           "V, 10 min %.1f V, Q(V) curve %s, reactive mode %u",
+           this->slot_index_, lo * 0.1f, hi * 0.1f, this->fac_conn_low_ * 0.1f,
+           this->fac_conn_high_ * 0.1f, this->fac_10min_ * 0.1f,
+           qv ? "set" : "absent", this->pf_model_raw_);
+}
+
+float GrowattInverter::protection_voltage_(bool line) const {
+  if (line) {
+    float l = this->peak_line_voltage();
+    if (!std::isnan(l))
+      return l;
+    return this->ac_voltage_is_line() ? this->peak_ac_voltage() : NAN;
+  }
+  return this->ac_voltage_is_line() ? NAN : this->peak_ac_voltage();
+}
+
+void GrowattInverter::track_protection_voltage_() {
+  float v = this->protection_voltage_(this->reports_line_voltage());
+  if (std::isnan(v) || v < 50.0f)
+    return;  // nothing measured, or the grid is gone: neither is a mean
+  uint32_t now = millis();
+  if (this->mean_bucket_start_ == 0) {
+    this->mean_bucket_start_ = now;
+  } else if (now - this->mean_bucket_start_ >= 60000) {
+    // Move on as many buckets as minutes went by, clearing the ones skipped.
+    uint32_t steps = (now - this->mean_bucket_start_) / 60000;
+    for (uint32_t k = 0; k < steps && k < MEAN_BUCKETS; k++) {
+      this->mean_idx_ = (this->mean_idx_ + 1) % MEAN_BUCKETS;
+      this->mean_sum_[this->mean_idx_] = 0;
+      this->mean_cnt_[this->mean_idx_] = 0;
+    }
+    this->mean_bucket_start_ += steps * 60000;
+  }
+  this->mean_sum_[this->mean_idx_] += v;
+  this->mean_cnt_[this->mean_idx_]++;
+}
+
+float GrowattInverter::protection_mean10_() const {
+  float sum = 0;
+  uint32_t cnt = 0;
+  for (uint8_t i = 0; i < MEAN_BUCKETS; i++) {
+    sum += this->mean_sum_[i];
+    cnt += this->mean_cnt_[i];
+  }
+  return cnt ? sum / cnt : NAN;
+}
+
+GrowattInverter::VoltageHeadroom GrowattInverter::voltage_headroom(
+    float hub_phase_limit, float hub_line_limit) const {
+  VoltageHeadroom r;
+  if (this->factory_known_ && this->convention_known_()) {
+    const bool line = this->reports_line_voltage();
+    const float margin = line ? this->voltage_margin_ * 1.7320508f
+                              : this->voltage_margin_;
+    const float v = this->protection_voltage_(line);
+    if (!std::isnan(v)) {
+      r.factory = true;
+      r.line = line;
+      r.value = v;
+      r.limit = this->fac_trip_high_ * 0.1f - margin;
+      r.headroom = r.limit - v;
+    }
+    const float mean = this->protection_mean10_();
+    if (this->fac_10min_ > 0 && !std::isnan(mean)) {
+      const float lim = this->fac_10min_ * 0.1f - margin;
+      if (std::isnan(r.headroom) || lim - mean < r.headroom) {
+        r.factory = true;
+        r.line = line;
+        r.mean = true;
+        r.value = mean;
+        r.limit = lim;
+        r.headroom = lim - mean;
+      }
+    }
+    if (!std::isnan(r.headroom))
+      return r;
+  }
+  // No factory limits on this model: the hub thresholds, each source against
+  // the threshold in its own convention.
+  const float own = this->peak_ac_voltage();
+  const bool own_is_line = this->ac_voltage_is_line();
+  if (!std::isnan(own)) {
+    r.value = own;
+    r.line = own_is_line;
+    r.limit = own_is_line ? hub_line_limit : hub_phase_limit;
+    r.headroom = r.limit - own;
+  }
+  const float l = this->peak_line_voltage();
+  if (!std::isnan(l) && (std::isnan(r.headroom) || hub_line_limit - l < r.headroom)) {
+    r.value = l;
+    r.line = true;
+    r.limit = hub_line_limit;
+    r.headroom = hub_line_limit - l;
+  }
+  return r;
+}
+
+void GrowattInverter::supervise_ac_fault_() {
+  const uint32_t now = millis();
+  // A power cycle in progress always finishes: the unit must not be left off.
+  if (this->fault_stage_ == 2) {
+    if (now - this->fault_stage_at_ >= 5000) {
+      ESP_LOGW(TAG, "slot %u: fault 300 recovery, switching back on (holding 0 = %u)",
+               this->slot_index_, this->onoff_raw_);
+      this->write_register(HO_ONOFF, this->onoff_raw_);
+      this->fault_cycles_++;
+      this->fault_stage_ = 0;
+      this->fault_next_try_ = now + this->fault_backoff_ms_;
+      this->fault_backoff_ms_ = std::min<uint32_t>(this->fault_backoff_ms_ * 2, 15 * 60000);
+    }
+    return;
+  }
+  if (this->fault_val_ != FAULT_AC_V_OUTRANGE) {
+    if (this->fault_stage_ != 0 || this->fault_ok_since_ != 0)
+      ESP_LOGI(TAG, "slot %u: fault 300 cleared", this->slot_index_);
+    this->fault_stage_ = 0;
+    this->fault_ok_since_ = 0;
+    this->fault_backoff_ms_ = 60000;
+    this->fault_next_try_ = 0;
+    this->fault_cycles_ = 0;
+    return;
+  }
+  if (this->fault_cycles_ >= FAULT_MAX_CYCLES)
+    return;  // restarts did not help this episode; wait for it to clear
+  if (!this->auto_protection_ || !this->factory_known_ || this->fac_conn_low_ == 0 ||
+      this->fac_conn_high_ == 0 || !this->convention_known_())
+    return;
+  // Never switch on a unit someone switched off, and never one that
+  // identification did not find on.
+  if (this->onoff_raw_ == 0 || this->onoff_raw_ == 2)
+    return;
+  for (uint8_t i = 0; i < this->reg_switch_count_; i++)
+    if (this->reg_switch_addr_[i] == HO_ONOFF && this->reg_switch_[i] != nullptr &&
+        !this->reg_switch_[i]->state)
+      return;
+
+  // Is the grid back inside the reconnect window, with the margin, on every
+  // phase, and the 10 minute mean below its limit?
+  const bool line = this->reports_line_voltage();
+  const float margin = line ? this->voltage_margin_ * 1.7320508f : this->voltage_margin_;
+  const float lo = this->fac_conn_low_ * 0.1f + margin;
+  const float hi = this->fac_conn_high_ * 0.1f - margin;
+  const float *v = line && !std::isnan(this->peak_line_voltage()) ? this->ac_line_voltage_
+                                                                   : this->ac_voltage_;
+  bool ok = false;
+  for (uint8_t i = 0; i < 3; i++) {
+    if (std::isnan(v[i]) || v[i] < 50.0f)
+      continue;  // phase not reported
+    if (v[i] < lo || v[i] > hi) { ok = false; break; }
+    ok = true;
+  }
+  const float mean = this->protection_mean10_();
+  if (ok && this->fac_10min_ > 0 && !std::isnan(mean) && mean > this->fac_10min_ * 0.1f - margin)
+    ok = false;
+  if (!ok) {
+    this->fault_ok_since_ = 0;
+    return;
+  }
+  if (this->fault_ok_since_ == 0)
+    this->fault_ok_since_ = now;
+
+  if (this->fault_stage_ == 0) {
+    if (now - this->fault_ok_since_ < 10000 || now < this->fault_next_try_)
+      return;
+    ESP_LOGW(TAG, "slot %u: fault 300 with the grid back inside %.1f..%.1f V for "
+             "10 s, clearing the fault", this->slot_index_, lo, hi);
+    this->write_register(HO_DEBUG_FLAG, DEBUG_FLAG_CLEAR_FAULTS);
+    this->fault_stage_ = 1;
+    this->fault_stage_at_ = now;
+  } else if (this->fault_stage_ == 1 && now - this->fault_stage_at_ >= 20000) {
+    if (this->fault_cycles_ + 1 == FAULT_MAX_CYCLES)
+      ESP_LOGW(TAG, "slot %u: last automatic power cycle for this fault 300 "
+               "episode", this->slot_index_);
+    ESP_LOGW(TAG, "slot %u: fault 300 still latched 20 s after clearing, "
+             "power cycling the inverter", this->slot_index_);
+    this->write_register(HO_ONOFF, 0);
+    this->fault_stage_ = 2;
+    this->fault_stage_at_ = now;
+  }
 }
 
 bool GrowattInverter::setting_is_storage_(uint8_t field) {

@@ -213,7 +213,7 @@ CONF_GRID_POWER_SENSOR_ID = "grid_power_sensor_id"
     HUB_MIN_STEP,
     HUB_MAX_STEP,
     HUB_OFFGRID_RATE,
-    HUB_PROTECTION_MARGIN,
+    HUB_INVERTER_V_MARGIN,
     HUB_RESTART_DELAY,
     HUB_VOLTAGE_SOFT_MARGIN,
     HUB_CAPABILITY_RATIO,
@@ -288,8 +288,10 @@ HUB_SETTINGS = {
                  "mdi:step-forward-2"),
     "offgrid_power_rate": (HUB_OFFGRID_RATE, 100, 0, 100, 1, UNIT_PERCENT,
                            "mdi:transmission-tower-off"),
-    "inverter_protection_margin": (HUB_PROTECTION_MARGIN, 10, 0, 50, 1,
-                                   UNIT_PERCENT, "mdi:shield-outline"),
+    # Distance kept from each inverter's own (factory) protection, phase volts;
+    # a unit that works in line terms gets it scaled by sqrt(3).
+    "inverter_voltage_margin": (HUB_INVERTER_V_MARGIN, 2, 0, 8, 0.5,
+                                UNIT_VOLT, "mdi:shield-outline"),
     "inverter_restart_delay": (HUB_RESTART_DELAY, 30, 0, 600, 1, UNIT_SECOND,
                                "mdi:timer-refresh-outline"),
     "grid_voltage_soft_margin": (HUB_VOLTAGE_SOFT_MARGIN, 8, 0, 50, 1,

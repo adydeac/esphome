@@ -72,6 +72,13 @@ void GrowattHub::setup() {
                p.version, PREFS_VERSION);
     }
   }
+  // The inverter voltage margin took over the slot of the protection margin,
+  // which was a percentage (10 by default). No volt margin is that large.
+  if (this->values_[HUB_INVERTER_V_MARGIN] > INVERTER_V_MARGIN_MAX) {
+    ESP_LOGW(TAG, "stored inverter margin %.1f is the old percentage, using %.1f V",
+             this->values_[HUB_INVERTER_V_MARGIN], configured[HUB_INVERTER_V_MARGIN]);
+    this->values_[HUB_INVERTER_V_MARGIN] = configured[HUB_INVERTER_V_MARGIN];
+  }
   for (uint8_t i = 0; i < HUB_SETTING_COUNT; i++)
     this->apply_setting_(i);
   this->publish_settings_();
@@ -143,7 +150,7 @@ void GrowattHub::apply_setting_(uint8_t field) {
     case HUB_MIN_STEP:          this->min_step_ = v; break;
     case HUB_MAX_STEP:          this->max_step_ = v; break;
     case HUB_OFFGRID_RATE:      this->offgrid_rate_ = v; break;
-    case HUB_PROTECTION_MARGIN: this->protection_margin_ = v; break;
+    case HUB_INVERTER_V_MARGIN: this->inverter_v_margin_ = v; break;
     case HUB_RESTART_DELAY:     this->restart_delay_s_ = (uint16_t) lroundf(v); break;
     case HUB_VOLTAGE_SOFT_MARGIN: this->voltage_soft_margin_ = v; break;
     case HUB_SETTLE_TIME:       this->settle_ms_ = (uint32_t) (v * 1000.0f); break;
@@ -1049,26 +1056,18 @@ void GrowattHub::control_power_() {
       GrowattInverter *inv = this->inverters_[i];
       if (!inv->is_enabled() || !inv->is_online())
         continue;
-      float own = inv->peak_ac_voltage();
-      float own_line_v = inv->peak_line_voltage();
-      bool ac_is_line = inv->ac_voltage_is_line();
-      float ac_limit = ac_is_line ? line_limit : limit;
-      bool over_ac = !std::isnan(own) && own > ac_limit;
-      bool over_line = !std::isnan(own_line_v) && own_line_v > line_limit;
-      if (!over_ac && !over_line)
+      auto h = inv->voltage_headroom(limit, line_limit);
+      if (std::isnan(h.headroom) || h.headroom >= 0)
         continue;
-      bool own_line = over_ac ? ac_is_line : true;
-      float own_limit = over_ac ? ac_limit : line_limit;
-      if (!over_ac)
-        own = own_line_v;
       if (inv->get_power_percent() <= inv->get_min_power_rate())
         continue;
       float from = inv->get_power_percent();
       inv->apply_power_rate(from - this->min_step_);
       this->set_decision_(
-          true, "slot %u at %.1f V on its own terminals, above the %.1f V %s "
-          "limit -> %.0f%% to %u%%",
-          (unsigned) i, own, own_limit, own_line ? "line" : "phase", from,
+          true, "slot %u at %.1f V%s on its own terminals, above the %.1f V %s "
+          "%slimit -> %.0f%% to %u%%",
+          (unsigned) i, h.value, h.mean ? " (10 min mean)" : "", h.limit,
+          h.line ? "line" : "phase", h.factory ? "factory " : "", from,
           inv->get_power_percent());
       cut = true;
     }
@@ -1302,18 +1301,12 @@ void GrowattHub::control_power_() {
     // the limit must not be pushed further. Its own terminals count as well as
     // the meter's view, and against the threshold in its own convention.
     bool blocked = false;
-    float own_p = inv->peak_ac_voltage();
-    float own_l = inv->peak_line_voltage();
-    float own_p_limit = inv->ac_voltage_is_line() ? line_limit : limit;
-    if (!std::isnan(own_p) && own_p > own_p_limit) {
+    auto own_h = inv->voltage_headroom(limit, line_limit);
+    if (!std::isnan(own_h.headroom) && own_h.headroom < 0) {
       blocked = true;
-      ESP_LOGD(TAG, "  slot %u: blocked, own terminals at %.1f V (limit %.1f)",
-               (unsigned) i, own_p, own_p_limit);
-    }
-    if (!std::isnan(own_l) && own_l > line_limit) {
-      blocked = true;
-      ESP_LOGD(TAG, "  slot %u: blocked, own line voltage %.1f V", (unsigned) i,
-               own_l);
+      ESP_LOGD(TAG, "  slot %u: blocked, own %s %.1f V over the %.1f V %slimit",
+               (unsigned) i, own_h.mean ? "10 min mean" : "terminals",
+               own_h.value, own_h.limit, own_h.factory ? "factory " : "");
     }
     if (inv->get_phases() >= 3) {
       for (uint8_t q = 0; q < 3; q++)
@@ -1441,16 +1434,12 @@ void GrowattHub::control_power_() {
     }
     // Compare like with like by measuring each source's distance to its own
     // limit, then keep whichever is closest.
-    const float own_vs[2] = {best->peak_ac_voltage(), best->peak_line_voltage()};
-    const float own_ls[2] = {best->ac_voltage_is_line() ? line_limit : limit,
-                             line_limit};
-    for (uint8_t k = 0; k < 2; k++) {
-      if (std::isnan(own_vs[k]))
-        continue;
-      if (std::isnan(near_v) ||
-          (own_ls[k] - own_vs[k]) < (near_limit - near_v)) {
-        near_v = own_vs[k];
-        near_limit = own_ls[k];
+    {
+      auto bh = best->voltage_headroom(limit, line_limit);
+      if (!std::isnan(bh.headroom) &&
+          (std::isnan(near_v) || bh.headroom < (near_limit - near_v))) {
+        near_v = bh.value;
+        near_limit = bh.limit;
       }
     }
     if (!std::isnan(near_v) && near_v > near_limit - this->voltage_soft_margin_ &&
@@ -1491,15 +1480,11 @@ void GrowattHub::update() {
   this->update_aggregates_();
   this->update_conditions_();
 
-  // Push the widened trip thresholds down to every inverter. They apply them
-  // once they know whether they speak in phase or line voltages.
-  float m = 1.0f + this->protection_margin_ / 100.0f;
+  // Each inverter keeps to its own factory protection, less this margin, and
+  // takes the restart delay the hub asks for.
   for (auto *inv : this->inverters_) {
-    inv->set_protection_targets(this->values_[HUB_PHASE_V_LOW] / m,
-                                this->values_[HUB_PHASE_V_HIGH] * m,
-                                this->values_[HUB_LINE_V_LOW] / m,
-                                this->values_[HUB_LINE_V_HIGH] * m,
-                                this->restart_delay_s_);
+    inv->set_voltage_margin(this->inverter_v_margin_);
+    inv->set_restart_delay_target(this->restart_delay_s_);
   }
 
   // A reboot starts everything at zero, so the inverters are never left running
@@ -1526,8 +1511,8 @@ void GrowattHub::dump_config() {
                 this->values_[HUB_PHASE_V_HIGH]);
   ESP_LOGCONFIG(TAG, "  grid line voltage: %.1f .. %.1f V",
                 this->values_[HUB_LINE_V_LOW], this->values_[HUB_LINE_V_HIGH]);
-  ESP_LOGCONFIG(TAG, "  inverter trip margin: %.0f %%, restart delay %u s",
-                this->protection_margin_, this->restart_delay_s_);
+  ESP_LOGCONFIG(TAG, "  inverter voltage margin: %.1f V (phase), restart delay %u s",
+                this->inverter_v_margin_, this->restart_delay_s_);
   ESP_LOGCONFIG(TAG, "  UPS load max: %.0f %% (avg %.0f %%)",
                 this->values_[HUB_UPS_MAX_LOAD],
                 this->values_[HUB_UPS_MAX_LOAD_AVG]);

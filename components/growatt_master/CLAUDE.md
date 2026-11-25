@@ -279,6 +279,46 @@ It can still be turned off per inverter, and there is a real reason to: writing
 these registers wrong can stop a unit connecting, or stop it disconnecting when
 it should.
 
+### The unit's own protection is the limit, not guessed hub thresholds
+
+Holding 52/53 used to be widened to the hub thresholds plus
+`inverter_protection_margin` (%). That window was a guess, and it was not the
+only protection on the unit: Protocol II v1.24 documents trip stages 2 and 3
+(56/57, 60/61), a reconnect window (64/65) and a 10 minute mean limit (80), all
+read with the first holding group and all left at their factory values. On the
+fleet (2026-11-25) a MID 40K reads trip 278.8..458.1 V, reconnect
+338.6..438.2 V and 10 min 438.2 V (line terms: 253 V per phase), the MIN
+TL-XH units 161.0..264.5 V, reconnect 180/195.5..280 V and 10 min 253 V. The
+hub's line limit of 450 V let the controller run a MID 40K straight into its
+reconnect and 10 minute limits.
+
+Now `parse_factory_protection_()` reads them at identification and:
+
+- 52/53 are set to the tighter of stages 2/3 instead of being widened.
+- The controller judges each inverter against its own limits less
+  `inverter_voltage_margin` (phase volts, times sqrt(3) for a line convention
+  unit): the instantaneous peak against the trip level, and a 10 minute mean
+  (ten one minute buckets of the same peak) against the 10 minute limit.
+  `voltage_headroom()` returns the tighter of the two; models with nothing in
+  56..61 fall back to the hub thresholds.
+- Q(V) (holding 89 = 6) is enabled when the factory curve 93..96 is set.
+
+The margin took the stored slot of the old percentage, so the hub prefs keep
+their layout; a stored value above `INVERTER_V_MARGIN_MAX` can only be the old
+percentage and is reset to the configured default.
+
+**Fault 300 that outlives its cause.** With the grid back inside the reconnect
+window (less the margin) on every phase and the 10 minute mean under its limit
+for 10 s, `supervise_ac_fault_()` writes holding 610 bit 1 ("clear the faults
+that need a power cycle"), then switches the unit off and back on to whatever
+holding 0 held at identification. Never for a unit that was found off or whose
+on switch is off. The MID 40K rejects 610 with exception 1, and on
+2026-11-25 three power cycles did not clear its fault 300 either, with
+416..421 V line and 247..251 V per phase - well inside every documented window.
+So the restarts are capped at two per fault episode (holding 0 may be EEPROM
+backed). What keeps it latched is still unknown; a 28 V spread between phases
+(L1 ~246, L3 ~218) and fault subcode 7 (input 107) are the leads.
+
 ### Holding 2 controls whether settings survive a power cycle
 
 It decides whether registers 3, 4, 5 and 99 are remembered. Clearing it has two

@@ -138,7 +138,10 @@ enum HubSetting : uint8_t {
   HUB_MIN_STEP,            // %
   HUB_MAX_STEP,            // %
   HUB_OFFGRID_RATE,        // %
-  HUB_PROTECTION_MARGIN,   // %
+  // V, phase terms: distance kept from each inverter's own protection. Takes
+  // the slot of the old protection margin (%), so stored settings keep their
+  // positions; setup() resets a stored value that can only be the old percent.
+  HUB_INVERTER_V_MARGIN,
   HUB_RESTART_DELAY,       // s
   HUB_VOLTAGE_SOFT_MARGIN, // V
   HUB_CAPABILITY_RATIO,    // fraction of the implied limit that counts as "binding"
@@ -147,6 +150,10 @@ enum HubSetting : uint8_t {
   HUB_STARTUP_GRACE,       // s, before a slot that has never answered is dropped
   HUB_SETTING_COUNT,
 };
+
+// Upper bound of HUB_INVERTER_V_MARGIN; also what tells a stored old
+// percentage apart from a margin in volts.
+static const float INVERTER_V_MARGIN_MAX = 8.0f;
 
 // Persistence layout. Every stored structure carries a version, because a size
 // mismatch makes load() fail wholesale and lose every stored setting, while a
@@ -423,7 +430,7 @@ class GrowattHub : public PollingComponent {
   // development site take 15-30 s to ramp, and a six second control cycle will
   // happily issue four more commands inside that window.
   uint32_t settle_ms_{30000};
-  float protection_margin_{10.0f};
+  float inverter_v_margin_{2.0f};
   uint16_t restart_delay_s_{30};
   bool rebalance_{true};
   float rebalance_threshold_{300.0f};
