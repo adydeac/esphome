@@ -120,6 +120,21 @@ static const char *status_text(uint16_t code) {
   }
 }
 
+// TL-XH BMS working state, input 3212, as listed in protocol II v1.24.
+static const char *bms_status_text(uint16_t code) {
+  switch (code) {
+    case 0: return "Dormant";
+    case 1: return "Charging";
+    case 2: return "Discharging";
+    case 3: return "Idle";
+    case 4: return "Standby";
+    case 5: return "Soft Start";
+    case 6: return "Fault";
+    case 7: return "Updating";
+    default: return "Unknown";
+  }
+}
+
 // Codes 7, 8 and 9 mean the inverter is running disconnected from the mains.
 static inline bool status_is_off_grid(uint16_t code) {
   return code >= 7 && code <= 9;
@@ -1500,6 +1515,23 @@ void GrowattInverter::parse_storage_xh_(std::span<const uint16_t> data) {
   pub1(this->bms_temperature_, data, XS_BMS_TEMP, ONE_DEC);
   pub1(this->battery_cycles_, data, XS_BAT_CYCLES, 1.0f);
   pub1(this->battery_health_, data, XS_BAT_HEALTH, 1.0f);
+
+  // What the BMS allows, and why it is holding back. TL-XH only: the SPH block
+  // has no equivalent, so these stay unset on that family rather than reading
+  // zero. A charge rate that falls in steps with the temperature is the BMS's
+  // limit, not the controller's - these are what tell the two apart.
+  pub1(this->bms_max_charge_current_, data, XS_BMS_MAX_CHARGE, TWO_DEC);
+  pub1(this->bms_max_discharge_current_, data, XS_BMS_MAX_DISCHARGE, TWO_DEC);
+  pub1(this->bms_derate_reason_, data, XS_BMS_DERATE_REASON, 1.0f);
+  pub1(this->bms_status_, data, XS_BMS_STATUS, 1.0f);
+  pub1(this->bms_request_flags_, data, XS_BMS_REQUEST, 1.0f);
+  pub1(this->bms_protection_, data, XS_BMS_PROTECT1, 1.0f);
+  pub1(this->bms_protection2_, data, XS_BMS_PROTECT2, 1.0f);
+  pub1(this->bms_warning_, data, XS_BMS_WARN1, 1.0f);
+  pub1(this->bms_warning2_, data, XS_BMS_WARN2, 1.0f);
+  pub1(this->bms_fault_, data, XS_BMS_FAULT1, 1.0f);
+  pub1(this->bms_fault2_, data, XS_BMS_FAULT2, 1.0f);
+  pub_text(this->bms_status_ts_, bms_status_text(reg16(data, XS_BMS_STATUS)));
 }
 
 // Values that are computed rather than read. Kept in the component so the

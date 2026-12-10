@@ -534,6 +534,23 @@ SENSORS = {
     "bms_voltage": ("set_bms_voltage", _V, 2, _DV, _M),
     "bms_current": ("set_bms_current", _A, 2, _DA, _M),
     "bms_temperature": ("set_bms_temperature", _C, 1, _DT, _M),
+    # --- TL-XH only: input 3199..3220 ---
+    # Limits the BMS imposes, so a long term statistic can show when and how far
+    # it held charging back (cold packs, mostly).
+    "bms_max_charge_current": ("set_bms_max_charge_current", _A, 2, _DA, _M),
+    "bms_max_discharge_current": ("set_bms_max_discharge_current", _A, 2, _DA,
+                                  _M),
+    # Codes and bit words, published raw: no state class, they are not
+    # quantities to average.
+    "bms_derate_reason": ("set_bms_derate_reason", None, 0, None, None),
+    "bms_status": ("set_bms_status", None, 0, None, None),
+    "bms_request_flags": ("set_bms_request_flags", None, 0, None, None),
+    "bms_protection": ("set_bms_protection", None, 0, None, None),
+    "bms_protection2": ("set_bms_protection2", None, 0, None, None),
+    "bms_warning": ("set_bms_warning", None, 0, None, None),
+    "bms_warning2": ("set_bms_warning2", None, 0, None, None),
+    "bms_fault": ("set_bms_fault", None, 0, None, None),
+    "bms_fault2": ("set_bms_fault2", None, 0, None, None),
     # --- derived, computed inside the component ---
     "ups_total_power": ("set_ups_total_power", _W, 1, _DW, _M),
     "ups_load_average": ("set_ups_load_avg", UNIT_PERCENT, 1, None, _M),
@@ -555,6 +572,8 @@ TEXT_SENSORS = {
     "fault": "set_fault_text_sensor",
     "derating": "set_derating_text_sensor",
     "state": "set_state_text_sensor",
+    # TL-XH only, input 3212 named per the protocol document.
+    "bms_status_text": "set_bms_status_text_sensor",
     # The hub's own per cycle line about this slot, published on the slot's
     # device so it needs no slot number to interpret.
     "control_summary": "set_control_summary_text_sensor",

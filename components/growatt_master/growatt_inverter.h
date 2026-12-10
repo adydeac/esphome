@@ -265,10 +265,24 @@ static const uint8_t XS_E_DISCHARGE_TODAY = 0;   // 3125
 static const uint8_t XS_E_DISCHARGE_TOTAL = 2;   // 3127
 static const uint8_t XS_E_CHARGE_TODAY = 4;      // 3129
 static const uint8_t XS_E_CHARGE_TOTAL = 6;      // 3131
+// BMS block, from protocol II v1.24 and not yet checked against a dump: the
+// offsets follow the document, the values still have to be compared with what
+// ShinePhone shows for the same pack.
+static const uint8_t XS_BMS_DERATE_REASON = 74;  // 3199
+static const uint8_t XS_BMS_PROTECT1 = 77;       // 3202
+static const uint8_t XS_BMS_WARN1 = 78;          // 3203
+static const uint8_t XS_BMS_FAULT1 = 79;         // 3204
+static const uint8_t XS_BMS_FAULT2 = 80;         // 3205
+static const uint8_t XS_BMS_REQUEST = 86;        // 3211, bit 0 no charge, bit 8 no discharge
+static const uint8_t XS_BMS_STATUS = 87;         // 3212
+static const uint8_t XS_BMS_PROTECT2 = 88;       // 3213
+static const uint8_t XS_BMS_WARN2 = 89;          // 3214
 static const uint8_t XS_BMS_SOC = 90;            // 3215
 static const uint8_t XS_BMS_VOLT = 91;           // 3216, 0.01 V
 static const uint8_t XS_BMS_CURR = 92;           // 3217, 0.01 A
-static const uint8_t XS_BMS_TEMP = 93;           // 3218, 0.1 C
+static const uint8_t XS_BMS_TEMP = 93;           // 3218, 0.1 C, hottest cell
+static const uint8_t XS_BMS_MAX_CHARGE = 94;     // 3219, 0.01 A
+static const uint8_t XS_BMS_MAX_DISCHARGE = 95;  // 3220, 0.01 A
 static const uint8_t XS_BAT_CYCLES = 96;         // 3221
 static const uint8_t XS_BAT_HEALTH = 97;         // 3222
 
@@ -1052,6 +1066,18 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   GI_SETTER(bms_voltage, bms_voltage_)
   GI_SETTER(bms_current, bms_current_)
   GI_SETTER(bms_temperature, bms_temperature_)
+  // input 3199..3220, TL-XH only
+  GI_SETTER(bms_max_charge_current, bms_max_charge_current_)
+  GI_SETTER(bms_max_discharge_current, bms_max_discharge_current_)
+  GI_SETTER(bms_derate_reason, bms_derate_reason_)
+  GI_SETTER(bms_status, bms_status_)
+  GI_SETTER(bms_request_flags, bms_request_flags_)
+  GI_SETTER(bms_protection, bms_protection_)
+  GI_SETTER(bms_protection2, bms_protection2_)
+  GI_SETTER(bms_warning, bms_warning_)
+  GI_SETTER(bms_warning2, bms_warning2_)
+  GI_SETTER(bms_fault, bms_fault_)
+  GI_SETTER(bms_fault2, bms_fault2_)
 
   // derived, computed inside the component
   GI_SETTER(ups_total_power, ups_total_power_)
@@ -1076,6 +1102,7 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   GI_TSETTER(fault_text_sensor, fault_ts_)
   GI_TSETTER(derating_text_sensor, derating_ts_)
   GI_TSETTER(state_text_sensor, state_ts_)
+  GI_TSETTER(bms_status_text_sensor, bms_status_ts_)
 #undef GI_TSETTER
 
  protected:
@@ -1501,6 +1528,17 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   sensor::Sensor *bms_voltage_{nullptr};
   sensor::Sensor *bms_current_{nullptr};
   sensor::Sensor *bms_temperature_{nullptr};
+  sensor::Sensor *bms_max_charge_current_{nullptr};
+  sensor::Sensor *bms_max_discharge_current_{nullptr};
+  sensor::Sensor *bms_derate_reason_{nullptr};
+  sensor::Sensor *bms_status_{nullptr};
+  sensor::Sensor *bms_request_flags_{nullptr};
+  sensor::Sensor *bms_protection_{nullptr};
+  sensor::Sensor *bms_protection2_{nullptr};
+  sensor::Sensor *bms_warning_{nullptr};
+  sensor::Sensor *bms_warning2_{nullptr};
+  sensor::Sensor *bms_fault_{nullptr};
+  sensor::Sensor *bms_fault2_{nullptr};
 
   sensor::Sensor *ups_total_power_{nullptr};
   sensor::Sensor *ups_load_avg_{nullptr};
@@ -1521,6 +1559,7 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   text_sensor::TextSensor *fault_ts_{nullptr};
   text_sensor::TextSensor *derating_ts_{nullptr};
   text_sensor::TextSensor *state_ts_{nullptr};
+  text_sensor::TextSensor *bms_status_ts_{nullptr};
 };
 
 // ---------------------------------------------------------------------------

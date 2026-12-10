@@ -288,6 +288,14 @@ Storage models only: ``system_work_mode``, ``fault_word``, ``battery_voltage``,
 counters, ``ups_frequency``, ``ups_load``, ``ups_power_factor``, and the
 ``bms_*`` family.
 
+TL-XH only (input 3199..3220, from protocol II v1.24, not yet checked against a
+dump): ``bms_max_charge_current`` and ``bms_max_discharge_current`` (A, the
+limits the BMS imposes), ``bms_derate_reason``, ``bms_status`` (with
+``bms_status_text`` as a text sensor), ``bms_request_flags`` (bit 0 charging
+prohibited, bit 8 discharging prohibited), and the raw words
+``bms_protection``, ``bms_protection2``, ``bms_warning``, ``bms_warning2``,
+``bms_fault``, ``bms_fault2``. ``bms_temperature`` is the hottest cell.
+
 Computed by the component: ``ups_total_power``, ``ups_load_average``,
 ``ups_max_power``, ``battery_modules``.
 

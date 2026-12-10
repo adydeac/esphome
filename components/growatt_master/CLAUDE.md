@@ -1203,6 +1203,15 @@ files change together, replace all of them.
   one: set a window that starts a minute from now, sample 3144 across the
   boundary, then flip the window's priority bits and sample again. Nothing reads
   the register until that has been done.
+- The TL-XH BMS registers 3199..3220 (`bms_max_charge_current`,
+  `bms_max_discharge_current`, `bms_derate_reason`, `bms_status`, the request
+  flags and the protection, warning and fault words). Offsets and scales are
+  from protocol II v1.24 only. Compare each against ShinePhone's BMS page for
+  the same pack before drawing conclusions from them; in particular whether
+  3219 tracks the charge power the pack actually accepts in the cold. The
+  document's rows 3191..3195 (cell temperatures) are garbled in the PDF - two
+  of them repeat "max cell" and "average" - so they are not mapped until a dump
+  shows which is which.
 - Whether derating mode 1 blocks legitimately or just means low sun.
 - Whether the Storage family expects phase or line voltage in registers 52-53;
   it is currently forced to phase in the development configuration.
