@@ -61,7 +61,11 @@ external_components:
 The copy must match the ESPHome that builds it. It replaces the core component,
 so a copy from another version can reference constants or helpers that version
 does not have: 2026.10 removed `CONF_DISABLE_CRC` from `esphome.const`, and the
-copy vendored from an older tree stopped importing.
+copy vendored from an older tree stopped importing. It breaks the other way too:
+core components that stay in core import from this copy. 2026.11 added
+`modbus_client` (auto-loaded by the hub), which reads `modbus.PDU_SPAN`; a 2026.10
+copy fails config validation with
+`module 'esphome.components.modbus' has no attribute 'PDU_SPAN'`.
 
 The script fetches upstream, copies the folder, and applies the three
 substitutions. Each one:
