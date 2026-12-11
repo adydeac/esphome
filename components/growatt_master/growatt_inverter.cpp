@@ -64,6 +64,13 @@ static inline void pub1(sensor::Sensor *s, std::span<const uint16_t> d,
     s->publish_state(reg16(d, reg) * unit);
 }
 
+// Signed single register: currents that change direction (negative = discharge).
+static inline void pub1s(sensor::Sensor *s, std::span<const uint16_t> d,
+                         size_t reg, float unit) {
+  if (s != nullptr)
+    s->publish_state((int16_t) reg16(d, reg) * unit);
+}
+
 static inline void pub2(sensor::Sensor *s, std::span<const uint16_t> d,
                         size_t reg, float unit) {
   if (s != nullptr)
@@ -1483,7 +1490,7 @@ void GrowattInverter::parse_storage_(std::span<const uint16_t> data) {
 
   pub1(this->bms_soc_, data, ST_BMS_SOC, 1.0f);
   pub1(this->bms_voltage_, data, ST_BMS_VOLT, TWO_DEC);
-  pub1(this->bms_current_, data, ST_BMS_CURR, TWO_DEC);
+  pub1s(this->bms_current_, data, ST_BMS_CURR, TWO_DEC);
   pub1(this->bms_temperature_, data, ST_BMS_TEMP, ONE_DEC);
   // Input 1090, published raw and without a unit. It sits immediately after the
   // BMS group at 1086..1089, where Growatt's map continues with current and
@@ -1511,7 +1518,7 @@ void GrowattInverter::parse_storage_xh_(std::span<const uint16_t> data) {
 
   pub1(this->bms_soc_, data, XS_BMS_SOC, 1.0f);
   pub1(this->bms_voltage_, data, XS_BMS_VOLT, TWO_DEC);
-  pub1(this->bms_current_, data, XS_BMS_CURR, TWO_DEC);
+  pub1s(this->bms_current_, data, XS_BMS_CURR, TWO_DEC);
   pub1(this->bms_temperature_, data, XS_BMS_TEMP, ONE_DEC);
   pub1(this->battery_cycles_, data, XS_BAT_CYCLES, 1.0f);
   pub1(this->battery_health_, data, XS_BAT_HEALTH, 1.0f);
