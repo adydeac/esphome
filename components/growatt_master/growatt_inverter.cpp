@@ -1519,7 +1519,13 @@ void GrowattInverter::parse_storage_xh_(std::span<const uint16_t> data) {
   pub1(this->bms_soc_, data, XS_BMS_SOC, 1.0f);
   pub1(this->bms_voltage_, data, XS_BMS_VOLT, TWO_DEC);
   pub1s(this->bms_current_, data, XS_BMS_CURR, TWO_DEC);
-  pub1(this->bms_temperature_, data, XS_BMS_TEMP, ONE_DEC);
+  // bms_temperature stays unset on this family: 3218, which it used to read,
+  // is not a cell (see XS_BMS_BOARD_TEMP), and the hottest cell is not
+  // identified yet.
+  pub1s(this->bms_min_cell_temperature_, data, XS_BMS_MIN_CELL_TEMP, ONE_DEC);
+  pub1s(this->bms_board_temperature_, data, XS_BMS_BOARD_TEMP, ONE_DEC);
+  pub1(this->bms_max_cell_voltage_, data, XS_BMS_MAX_CELL_VOLT, THREE_DEC);
+  pub1(this->bms_min_cell_voltage_, data, XS_BMS_MIN_CELL_VOLT, THREE_DEC);
   pub1(this->battery_cycles_, data, XS_BAT_CYCLES, 1.0f);
   pub1(this->battery_health_, data, XS_BAT_HEALTH, 1.0f);
 

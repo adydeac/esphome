@@ -1208,10 +1208,16 @@ files change together, replace all of them.
   flags and the protection, warning and fault words). Offsets and scales are
   from protocol II v1.24 only. Compare each against ShinePhone's BMS page for
   the same pack before drawing conclusions from them; in particular whether
-  3219 tracks the charge power the pack actually accepts in the cold. The
-  document's rows 3191..3195 (cell temperatures) are garbled in the PDF - two
-  of them repeat "max cell" and "average" - so they are not mapped until a dump
-  shows which is which.
+  3219 tracks the charge power the pack actually accepts in the cold.
+  Checked on 2026-12-15 (ShinePhone and dumps of growatt04/05): SOC 3215,
+  voltage 3216, current 3217, status 3212, cycles 3221, health 3222, CV
+  voltage 3223, minimum cell temperature 3193 and minimum cell voltage 3231
+  match. 3218 is not a cell temperature (13..14 C above the coldest cell, now
+  `bms_board_temperature`). ShinePhone's single "BmsMaxCurr" (5.0 A) equals
+  3220, documented as the discharge limit, while 3219 read 2.5 A: the two may
+  be swapped. Settle it by comparing the real charge current with both on a
+  sunny day. Of 3191..3195 only 3193 (coldest) is identified; the hottest cell
+  is still open.
 - Whether derating mode 1 blocks legitimately or just means low sun.
 - Whether the Storage family expects phase or line voltage in registers 52-53;
   it is currently forced to phase in the development configuration.

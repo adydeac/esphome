@@ -534,6 +534,13 @@ SENSORS = {
     "bms_voltage": ("set_bms_voltage", _V, 2, _DV, _M),
     "bms_current": ("set_bms_current", _A, 2, _DA, _M),
     "bms_temperature": ("set_bms_temperature", _C, 1, _DT, _M),
+    # --- TL-XH only: input 3193, 3218, 3230, 3231 ---
+    # The coldest cell is what the BMS derates charging on.
+    "bms_min_cell_temperature": ("set_bms_min_cell_temperature", _C, 1, _DT,
+                                 _M),
+    "bms_board_temperature": ("set_bms_board_temperature", _C, 1, _DT, _M),
+    "bms_max_cell_voltage": ("set_bms_max_cell_voltage", _V, 3, _DV, _M),
+    "bms_min_cell_voltage": ("set_bms_min_cell_voltage", _V, 3, _DV, _M),
     # --- TL-XH only: input 3199..3220 ---
     # Limits the BMS imposes, so a long term statistic can show when and how far
     # it held charging back (cold packs, mostly).

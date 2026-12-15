@@ -288,13 +288,17 @@ Storage models only: ``system_work_mode``, ``fault_word``, ``battery_voltage``,
 counters, ``ups_frequency``, ``ups_load``, ``ups_power_factor``, and the
 ``bms_*`` family.
 
-TL-XH only (input 3199..3220, from protocol II v1.24, not yet checked against a
-dump): ``bms_max_charge_current`` and ``bms_max_discharge_current`` (A, the
+TL-XH only (input 3193..3231, from protocol II v1.24; checked against
+ShinePhone where noted): ``bms_min_cell_temperature`` (coldest cell, checked),
+``bms_board_temperature`` (input 3218, reads 13..14 °C above the coldest cell,
+most likely the BMS board), ``bms_min_cell_voltage`` (checked) and
+``bms_max_cell_voltage``, ``bms_max_charge_current`` and ``bms_max_discharge_current`` (A, the
 limits the BMS imposes), ``bms_derate_reason``, ``bms_status`` (with
 ``bms_status_text`` as a text sensor), ``bms_request_flags`` (bit 0 charging
 prohibited, bit 8 discharging prohibited), and the raw words
 ``bms_protection``, ``bms_protection2``, ``bms_warning``, ``bms_warning2``,
-``bms_fault``, ``bms_fault2``. ``bms_temperature`` is the hottest cell.
+``bms_fault``, ``bms_fault2``. ``bms_temperature`` is not published on TL-XH:
+the register it used to read is not a cell.
 
 Computed by the component: ``ups_total_power``, ``ups_load_average``,
 ``ups_max_power``, ``battery_modules``.

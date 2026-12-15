@@ -26,6 +26,7 @@ static const uint8_t CMD_WRITE_MULTI = 0x10;  // Function 16, page 7
 // Common register scaling factors
 static const float ONE_DEC = 0.1f;
 static const float TWO_DEC = 0.01f;
+static const float THREE_DEC = 0.001f;
 
 class GrowattInverter;
 class GrowattMeter;
