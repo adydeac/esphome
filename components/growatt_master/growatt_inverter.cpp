@@ -486,6 +486,7 @@ void GrowattInverter::begin_identification_() {
     this->caps_last_good_ = this->caps_;
     this->caps_last_good_valid_ = true;
   }
+  this->settings_read_ = false;
   this->caps_ = GrowattCaps{};        // clears the remembered string count too
   this->want_send_ = true;
 }
@@ -640,6 +641,7 @@ void GrowattInverter::zero_instantaneous_() {
   pub_val(this->grid_active_power_, 0.0f);
   pub_val(this->ac_charge_power_, 0.0f);
   pub_val(this->bat_charge_power_, 0.0f);
+  this->charge_power_w_ = NAN;
   pub_val(this->bat_discharge_power_, 0.0f);
   pub_val(this->bms_current_, 0.0f);
   pub_val(this->power_to_user_, 0.0f);
@@ -693,6 +695,7 @@ bool GrowattInverter::queued_(bool ok) {
     this->writing_ = false;
     this->write_head_ = (this->write_head_ + 1) % WRITE_QUEUE_SIZE;
     this->write_count_--;
+    this->write_failures_++;
     this->retries_ = 0;
     this->want_send_ = this->write_count_ > 0;
     return false;
@@ -872,6 +875,7 @@ void GrowattInverter::no_answer_(const char *why) {
     this->writing_ = false;
     this->write_head_ = (this->write_head_ + 1) % WRITE_QUEUE_SIZE;
     this->write_count_--;
+    this->write_failures_++;
     this->retries_ = 0;
     this->want_send_ = this->write_count_ > 0;
     return;
@@ -1414,6 +1418,7 @@ void GrowattInverter::parse_slow_main_(std::span<const uint16_t> data) {
 void GrowattInverter::parse_fast_bat_(std::span<const uint16_t> data) {
   pub2(this->bat_discharge_power_, data, 0, ONE_DEC);  // 1009
   pub2(this->bat_charge_power_, data, 2, ONE_DEC);     // 1011
+  this->charge_power_w_ = reg32(data, 2) * ONE_DEC;
   this->battery_voltage_v_ = reg16(data, 4) * ONE_DEC;  // 1013
   pub_val(this->battery_voltage_, this->battery_voltage_v_);
   this->battery_soc_pct_ = reg16(data, 5);              // 1014
@@ -1426,6 +1431,7 @@ void GrowattInverter::parse_fast_bat_(std::span<const uint16_t> data) {
 void GrowattInverter::parse_fast_bat_xh_(std::span<const uint16_t> data) {
   pub2(this->bat_discharge_power_, data, XB_P_DISCHARGE, ONE_DEC);
   pub2(this->bat_charge_power_, data, XB_P_CHARGE, ONE_DEC);
+  this->charge_power_w_ = reg32(data, XB_P_CHARGE) * ONE_DEC;
   this->battery_voltage_v_ = reg16(data, XB_VBAT) * TWO_DEC;
   pub_val(this->battery_voltage_, this->battery_voltage_v_);
   this->battery_soc_pct_ = reg16(data, XB_SOC);
@@ -2437,15 +2443,15 @@ uint16_t GrowattInverter::ac_charge_addr_() const {
                                                     : HO_BF_AC_CHARGE;
 }
 
-void GrowattInverter::set_setting(uint8_t field, float value) {
+bool GrowattInverter::set_setting(uint8_t field, float value) {
   if (field >= SET_COUNT)
-    return;
+    return false;
   uint16_t addr = this->setting_addr_(field);
   if (addr == 0)
-    return;
+    return false;
   uint16_t raw = (uint16_t) lroundf(value / SETTING_SCALE[field]);
   this->settings_[field] = raw;
-  this->queue_write_(CMD_WRITE_SINGLE, addr, &raw, 1);
+  return this->queue_write_(CMD_WRITE_SINGLE, addr, &raw, 1);
 }
 
 float GrowattInverter::get_setting(uint8_t field) const {
@@ -2503,15 +2509,15 @@ void GrowattInverter::set_register_switch(uint16_t address, uint16_t on_value,
   this->reg_switch_count_++;
 }
 
-void GrowattInverter::set_ac_charge(bool on) {
+bool GrowattInverter::set_ac_charge(bool on) {
   uint16_t addr = this->ac_charge_addr_();
   if (addr == 0) {
     ESP_LOGW(TAG, "slot %u: no storage, ignoring AC charge", this->slot_index_);
-    return;
+    return false;
   }
   this->ac_charge_ = on;
   uint16_t v = on ? 1 : 0;
-  this->queue_write_(CMD_WRITE_SINGLE, addr, &v, 1);
+  return this->queue_write_(CMD_WRITE_SINGLE, addr, &v, 1);
 }
 
 // ---------------------------- time windows ----------------------------
@@ -2668,42 +2674,57 @@ bool GrowattInverter::apply_windows(uint8_t mode) {
 // against an old stop for as long as the second frame takes, and a schedule
 // nobody asked for is a schedule the inverter will act on.
 bool GrowattInverter::apply_windows_xh_(uint8_t mode) {
-  uint8_t prio = xh_priority_for_mode(mode);
   bool all = true;
-  for (uint8_t p = 0; p < PERIOD_COUNT; p++) {
-    TimeWindow &w = this->windows_[mode][p];
-    uint16_t base = xh_window_base(mode, p);
-    uint16_t regs[2];
-    // The flags share the word with the start time, so they are composed here
-    // rather than preserved: this is the one moment the convention is allowed
-    // to correct what the register says, because the operator is writing this
-    // window. Anything else about it is left as it was found.
-    regs[0] = (uint16_t) (((w.enabled ? XH_WIN_ENABLED : 0) |
-                           ((prio & XH_WIN_PRIORITY_MASK)
-                            << XH_WIN_PRIORITY_SHIFT) |
-                           ((w.start_h & XH_WIN_HOUR_MASK)
-                            << XH_WIN_HOUR_SHIFT) |
-                           (w.start_m & XH_WIN_MINUTE_MASK)));
-    // Bits 13..15 of the stop word are reserved and go out clear.
-    regs[1] = (uint16_t) (((w.stop_h & XH_WIN_HOUR_MASK) << XH_WIN_HOUR_SHIFT) |
-                          (w.stop_m & XH_WIN_MINUTE_MASK));
-    if (w.priority != prio)
-      ESP_LOGI(TAG, "slot %u: window %u was %s, writing it as %s",
-               this->slot_index_, mode * PERIOD_COUNT + p + 1,
-               xh_priority_text(w.priority), xh_priority_text(prio));
-    ESP_LOGI(TAG, "slot %u: %s period %u -> %u: %02u:%02u-%02u:%02u %s",
-             this->slot_index_, window_mode_text(mode), p + 1, base, w.start_h,
-             w.start_m, w.stop_h, w.stop_m, w.enabled ? "enabled" : "off");
-    if (!this->queue_write_(CMD_WRITE_MULTI, base, regs, 2)) {
-      all = false;
-      continue;
-    }
-    // Only once the frame is queued: a dropped write leaves the register as it
-    // was, and our copy has to say the same or the next read back looks like
-    // the inverter changed its mind.
-    w.priority = prio;
-  }
+  for (uint8_t p = 0; p < PERIOD_COUNT; p++)
+    all &= this->write_window_xh_(mode, p);
   return all;
+}
+
+bool GrowattInverter::apply_window(uint8_t mode, uint8_t period) {
+  if (mode >= MODE_COUNT || period >= PERIOD_COUNT ||
+      this->caps_.storage_family != STORAGE_TLXH)
+    return false;
+  std::string reason;
+  if (this->windows_overlap(&reason)) {
+    ESP_LOGE(TAG, "slot %u: refusing to write, %s", this->slot_index_,
+             reason.c_str());
+    return false;
+  }
+  return this->write_window_xh_(mode, period);
+}
+
+bool GrowattInverter::write_window_xh_(uint8_t mode, uint8_t p) {
+  uint8_t prio = xh_priority_for_mode(mode);
+  TimeWindow &w = this->windows_[mode][p];
+  uint16_t base = xh_window_base(mode, p);
+  uint16_t regs[2];
+  // The flags share the word with the start time, so they are composed here
+  // rather than preserved: this is the one moment the convention is allowed
+  // to correct what the register says, because the operator is writing this
+  // window. Anything else about it is left as it was found.
+  regs[0] = (uint16_t) (((w.enabled ? XH_WIN_ENABLED : 0) |
+                         ((prio & XH_WIN_PRIORITY_MASK)
+                          << XH_WIN_PRIORITY_SHIFT) |
+                         ((w.start_h & XH_WIN_HOUR_MASK)
+                          << XH_WIN_HOUR_SHIFT) |
+                         (w.start_m & XH_WIN_MINUTE_MASK)));
+  // Bits 13..15 of the stop word are reserved and go out clear.
+  regs[1] = (uint16_t) (((w.stop_h & XH_WIN_HOUR_MASK) << XH_WIN_HOUR_SHIFT) |
+                        (w.stop_m & XH_WIN_MINUTE_MASK));
+  if (w.priority != prio)
+    ESP_LOGI(TAG, "slot %u: window %u was %s, writing it as %s",
+             this->slot_index_, mode * PERIOD_COUNT + p + 1,
+             xh_priority_text(w.priority), xh_priority_text(prio));
+  ESP_LOGI(TAG, "slot %u: %s period %u -> %u: %02u:%02u-%02u:%02u %s",
+           this->slot_index_, window_mode_text(mode), p + 1, base, w.start_h,
+           w.start_m, w.stop_h, w.stop_m, w.enabled ? "enabled" : "off");
+  if (!this->queue_write_(CMD_WRITE_MULTI, base, regs, 2))
+    return false;
+  // Only once the frame is queued: a dropped write leaves the register as it
+  // was, and our copy has to say the same or the next read back looks like
+  // the inverter changed its mind.
+  w.priority = prio;
+  return true;
 }
 
 void GrowattInverter::set_window_number(uint8_t mode, uint8_t period,
@@ -2756,6 +2777,7 @@ void GrowattInverter::parse_settings_(std::span<const uint16_t> data) {
       w.priority = xh_priority_for_mode(m);
     }
   }
+  this->settings_read_ = true;
   this->publish_settings_();
   ESP_LOGI(TAG, "slot %u: settings read back (GF %u%%/%u%%, BF %u%%/%u%%, AC %s)",
            this->slot_index_, this->settings_[SET_GF_DISCHARGE_RATE],
@@ -2808,6 +2830,7 @@ void GrowattInverter::parse_settings_xh_(std::span<const uint16_t> data) {
     }
   }
 
+  this->settings_read_ = true;
   this->publish_settings_();
   ESP_LOGI(TAG,
            "slot %u: settings read back (GF %u%%/%u%%, BF %u%%/%u%%, AC %s), "
@@ -2956,6 +2979,7 @@ void GrowattInverter::finish_write_(modbus::ResponseStatus status) {
              this->slot_index_, w.address,
              (unsigned) static_cast<uint8_t>(status.value()));
     this->mark_rejected_(w.address);
+    this->write_failures_++;
   }
   this->writing_ = false;
   this->write_head_ = (this->write_head_ + 1) % WRITE_QUEUE_SIZE;
@@ -3195,6 +3219,7 @@ void GrowattInverter::on_custom_response(std::span<const uint8_t> request_pdu,
     this->writing_ = false;
     this->write_head_ = (this->write_head_ + 1) % WRITE_QUEUE_SIZE;
     this->write_count_--;
+    this->write_failures_++;
     this->retries_ = 0;
     this->want_send_ = this->write_count_ > 0;
     return;

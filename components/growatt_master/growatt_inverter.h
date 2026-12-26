@@ -636,9 +636,10 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   // ------------------------------ write API ------------------------------
   // Independent settings go out immediately as function 0x06. Values are in
   // engineering units; the scale table converts to the raw register value.
-  void set_setting(uint8_t field, float value);
+  // False when the write did not enter the queue.
+  bool set_setting(uint8_t field, float value);
   float get_setting(uint8_t field) const;
-  void set_ac_charge(bool on);
+  bool set_ac_charge(bool on);
   bool get_ac_charge() const { return this->ac_charge_; }
 
   // Which mains phase this inverter feeds. Only meaningful when single phase.
@@ -676,6 +677,17 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   bool get_window_enabled(uint8_t mode, uint8_t period) const;
   // Returns false and logs the reason when validation fails.
   bool apply_windows(uint8_t mode);
+  // One period only, TL-XH: there each window is a write of its own.
+  bool apply_window(uint8_t mode, uint8_t period);
+  // The settings block was read back since the last identification began, so
+  // the local copies are what the inverter runs and not defaults.
+  bool settings_read() const { return this->settings_read_; }
+  uint8_t writes_pending() const { return this->write_count_; }
+  // Writes refused or never acknowledged. The local copy of a setting changes
+  // when the write is queued, so this is the only trace a lost one leaves.
+  uint32_t write_failures() const { return this->write_failures_; }
+  // Entities do not follow a change made from code on their own.
+  void publish_settings() { this->publish_settings_(); }
   bool windows_overlap(std::string *reason = nullptr) const;
 
   // Entity back references so the component can push freshly read values.
@@ -756,6 +768,8 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
     this->charge_priority_num_ = n;
   }
   float get_grid_power() const { return this->grid_power_w_; }
+  float get_pv_power() const { return this->pv_power_w_; }
+  float get_charge_power() const { return this->charge_power_w_; }
 
   void set_power_percent(uint8_t p) { this->power_percent_ = p > 100 ? 100 : p; }
   uint8_t get_power_percent() const { return this->power_percent_; }
@@ -1155,6 +1169,7 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   void parse_device_info_(std::span<const uint16_t> data);
   void parse_storage_(std::span<const uint16_t> data);
   bool apply_windows_xh_(uint8_t mode);
+  bool write_window_xh_(uint8_t mode, uint8_t period);
   void parse_settings_(std::span<const uint16_t> data);
   void parse_settings_xh_(std::span<const uint16_t> data);
   // Where a setting lives on this slot's family, 0 when it has no such
@@ -1448,6 +1463,9 @@ class GrowattInverter : public PollingComponent, public modbus::ModbusClientDevi
   float battery_soc_pct_{NAN};
   float grid_power_w_{NAN};
   float pv_power_w_{NAN};
+  float charge_power_w_{NAN};
+  bool settings_read_{false};
+  uint32_t write_failures_{0};
   float ups_phase_power_[3]{};
   uint16_t ups_avg_buf_[UPS_AVG_MAX]{};
   uint8_t ups_avg_pos_{0};

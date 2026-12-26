@@ -1,5 +1,6 @@
 #include "growatt_master.h"
 #include "growatt_inverter.h"
+#include "growatt_absorber.h"
 #include "growatt_meter.h"
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
@@ -104,6 +105,9 @@ void GrowattHub::setup() {
   // interval costs one control step and buys the identification pass an
   // uncontended bus.
   this->last_step_ = this->last_refresh_ = millis();
+
+  if (this->absorber_ != nullptr)
+    this->absorber_->setup();
 }
 
 void GrowattHub::save_prefs_() {
@@ -758,6 +762,8 @@ void GrowattHub::control_power_() {
   if (!this->grid_available()) {
     if (now - this->last_step_ >= this->step_interval_) {
       this->last_step_ = now;
+      if (this->absorber_ != nullptr)
+        this->absorber_->release_all("off grid");
       this->set_all_(this->offgrid_rate_, "off grid, all inverters at maximum");
     }
     return;
@@ -772,6 +778,8 @@ void GrowattHub::control_power_() {
     if (now - this->last_step_ < this->step_interval_)
       return;
     this->last_step_ = now;
+    if (this->absorber_ != nullptr)
+      this->absorber_->release_all("meter offline");
     if (!this->offline_logged_) {
       ESP_LOGW(TAG, "meter offline, last frame %u ms ago",
                (unsigned) this->meter_age_ms_);
@@ -903,6 +911,11 @@ void GrowattHub::control_power_() {
            any_inverter_over ? ", INVERTER OVER" : "");
   ESP_LOGD(TAG, "  %s", grid_line);
   this->publish_text_(this->grid_ts_, grid_line);
+
+  // Before the voltage checks and the export cut: it only ever adds load or
+  // takes output away, and the cut has to know what it is already handling.
+  if (this->absorber_ != nullptr)
+    this->absorber_->plan(err, now);
 
   for (size_t i = 0; i < this->inverters_.size(); i++) {
     GrowattInverter *inv = this->inverters_[i];
@@ -1094,6 +1107,12 @@ void GrowattHub::control_power_() {
     uint8_t p = order[k];
     if (std::isnan(exported[p]) || exported[p] <= this->export_threshold_)
       continue;
+    if (this->absorber_ != nullptr &&
+        this->absorber_->defers_export(p, exported[p], now)) {
+      ESP_LOGD(TAG, "  L%u exporting %.0f W, left to the battery there", p + 1,
+               exported[p]);
+      continue;
+    }
 
     // Two rounds: single phase units wired to this phase first, because
     // trimming a three phase unit would also cut phases that may still be
@@ -1216,6 +1235,8 @@ void GrowattHub::control_power_() {
         GrowattInverter *inv = this->inverters_[i];
         if (!controllable_(inv))
           continue;
+        if (this->absorber_ != nullptr && this->absorber_->holds(inv))
+          continue;
         if (inv->get_phases() >= 3 || inv->get_phase() != bind)
           continue;
         if (inv->get_power_percent() <= inv->get_min_power_rate())
@@ -1291,6 +1312,8 @@ void GrowattHub::control_power_() {
   for (size_t i = 0; i < this->inverters_.size(); i++) {
     GrowattInverter *inv = this->inverters_[i];
     if (!controllable_(inv))
+      continue;
+    if (this->absorber_ != nullptr && this->absorber_->holds(inv))
       continue;
     if (inv->get_power_percent() >= inv->get_max_power_rate())
       continue;
@@ -1500,6 +1523,8 @@ void GrowattHub::update() {
     return;
   }
   this->control_power_();
+  if (this->absorber_ != nullptr)
+    this->absorber_->tick(millis());
 }
 
 void GrowattHub::dump_config() {

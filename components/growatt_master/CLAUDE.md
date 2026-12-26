@@ -40,6 +40,7 @@ components/growatt_master/
   growatt_master.h/.cpp  hub: thresholds, aggregates, controller
   growatt_inverter.h/.cpp  one inverter, its entities
   growatt_meter.h/.cpp     one meter, its entities
+  growatt_absorber.h/.cpp  charges batteries from the grid to make room
 ```
 
 The hub forward declares the inverter and meter classes and only dereferences
@@ -110,8 +111,8 @@ SOCs, AC charge and both time windows therefore exist as entities on a MIN
 TL-XH, read back as zero, and accept writes that go nowhere. The family has the
 same functions in its own holding block - 3036 and 3037 for the grid-first rate
 and stop SOC, 3047 to 3049 for the battery-first rate, stop SOC and AC charge,
-with two register time windows at 3038 and 3040 - and `README.md` carries the
-map. Nothing reads or writes them yet.
+with two register time windows at 3038..3045 and 3050..3059 - and `README.md`
+carries the map. The entities of a TL-XH are pointed there.
 
 The fix is not to hide the entities on a TL-XH but to re-point them, which needs
 `SETTING_ADDR` to become per family rather than one flat table, with a zero
@@ -458,7 +459,10 @@ holds the thresholds and the offline action, `growatt_slot_N` the address, phase
 and string overrides, wiring, safe rate, configured nameplate and charge
 priority SOC, and
 `growatt_meter_N` the address
-and model. Nothing else is stored.
+and model. The battery absorber adds `growatt_absorber_settings` and one
+`growatt_absorber_unit` + slot record: what a unit was set to before it was
+engaged, synced to flash before the first register is touched so that a reboot
+in the middle can still be undone. Nothing else is stored.
 
 Every one of them starts with a version byte and ends with reserved space, and
 that is not decoration. ESPHome keys a preference by type, so changing `sizeof`
@@ -875,6 +879,39 @@ out the refresh interval.
 
 Setting `min_power_rate` and `max_power_rate` to the same value takes an
 inverter out of automatic control without removing it from the configuration.
+
+### The battery absorber
+
+A three phase unit without a battery stops at the phase with the least import.
+`growatt_absorber` makes room there: it first lowers what a single phase TL-XH
+on that phase feeds in, so its sun stays in its own battery, and only then
+charges that battery from the grid. It never raises the throttled unit itself;
+the normal increase pass fills the room. Every short phase needs a battery that
+can still take more, or nothing happens. The same mechanism takes an export
+that no reduction can remove.
+
+It has three modes, `Off` (default), `Monitor` (logs decisions, writes nothing)
+and `Active`. The voltage cuts, the meter offline handling and off grid mode
+never wait for it; only the export cut does, within `export_tolerance` and
+`export_time`, and only while a battery on that phase can still draw more.
+
+Measured on a MIN 6000TL-XH, 2026-12-26, and the reason it works this way:
+
+- AC charge (3049) has no effect while a grid first window is active, at charge
+  rates from 10 to 60 %. Under a battery first window it charges from the grid,
+  but only above what PV already gives: nothing at 10 %, about 240 W at 15 %.
+- The charge rate (3047) limits PV and grid charging together, about 50.3 W per
+  percent, and the unit follows within 5 s. 100 % would be about 5 kW
+  (extrapolated). Too low a rate curtails the panels, under grid first as well,
+  so it is never set below PV plus a margin.
+- An active power rate of 2..9 % does not limit AC charging.
+- Back in grid first the unit feeds in at whatever its active power rate had
+  been raised to meanwhile (540 W exported for 10 s), so the hub may not raise
+  the rate while a unit is engaged and for two minutes after.
+
+Engaging therefore means swapping the windows, one confirmed write at a time.
+Whether these writes wear an EEPROM, and whether holding 2 covers 3036..3059,
+is not known; the status text counts them.
 
 ## Hub thresholds
 

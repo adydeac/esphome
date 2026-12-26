@@ -30,6 +30,7 @@ static const float THREE_DEC = 0.001f;
 
 class GrowattInverter;
 class GrowattMeter;
+class GrowattAbsorber;
 
 // Where each family keeps its own Modbus address, and how it has to be written.
 // Growatt holds it as a plain integer at holding 30 and takes function 6.
@@ -294,6 +295,9 @@ class GrowattHub : public PollingComponent {
   void set_rebalancing(bool v) { this->rebalance_ = v; }
   void set_rebalance_threshold(float w) { this->rebalance_threshold_ = w; }
 
+  // Optional: charges batteries from the grid to make room for production.
+  void set_absorber(GrowattAbsorber *a) { this->absorber_ = a; }
+
   // ------------------------------ entities ------------------------------
   void set_meter_import(sensor::Sensor *s) { this->import_sens_ = s; }
   void set_meter_export(sensor::Sensor *s) { this->export_sens_ = s; }
@@ -433,6 +437,7 @@ class GrowattHub : public PollingComponent {
   uint32_t settle_ms_{30000};
   float inverter_v_margin_{2.0f};
   uint16_t restart_delay_s_{30};
+  GrowattAbsorber *absorber_{nullptr};
   bool rebalance_{true};
   float rebalance_threshold_{300.0f};
 };

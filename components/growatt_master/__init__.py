@@ -179,6 +179,9 @@ GrowattMeter = ns.class_(
 )
 GrowattMeterModelSelect = ns.class_("GrowattMeterModelSelect", select.Select)
 GrowattHubNumber = ns.class_("GrowattHubNumber", number.Number)
+GrowattAbsorber = ns.class_("GrowattAbsorber")
+GrowattAbsorberSelect = ns.class_("GrowattAbsorberSelect", select.Select)
+GrowattAbsorberNumber = ns.class_("GrowattAbsorberNumber", number.Number)
 
 # ------------------------------ hub thresholds ------------------------------
 # Written down once here and consumed through the derived binary sensors, so
@@ -221,6 +224,33 @@ CONF_GRID_POWER_SENSOR_ID = "grid_power_sensor_id"
     HUB_SETTLE_TIME,
     HUB_STARTUP_GRACE,
 ) = range(30)
+
+# ------------------------------ battery absorber ------------------------------
+CONF_ABSORBER = "battery_absorber"
+# Must match MODES in growatt_absorber.cpp.
+ABSORBER_MODES = ["Off", "Monitor", "Active"]
+# key -> (default, min, max, step, unit, icon), in the order of AbsorbSetting in
+# growatt_absorber.h. Append only: the position is the slot in flash.
+ABSORBER_SETTINGS = {
+    "max_soc": (95, 10, 100, 1, UNIT_PERCENT, "mdi:battery-high"),
+    "max_grid_power": (3000, 100, 10000, 100, UNIT_WATT,
+                       "mdi:transmission-tower-import"),
+    "full_charge_power": (5000, 500, 20000, 50, UNIT_WATT,
+                          "mdi:battery-charging-100"),
+    "import_tolerance": (300, 100, 5000, 10, UNIT_WATT,
+                         "mdi:transmission-tower-import"),
+    "import_time": (120, 10, 3600, 10, UNIT_SECOND, "mdi:timer-outline"),
+    "export_tolerance": (200, 0, 5000, 10, UNIT_WATT,
+                         "mdi:transmission-tower-export"),
+    "export_time": (10, 0, 300, 1, UNIT_SECOND, "mdi:timer-outline"),
+    "step_interval": (30, 10, 600, 5, UNIT_SECOND, "mdi:timer-cog-outline"),
+    "confirm_time": (30, 0, 600, 5, UNIT_SECOND, "mdi:timer-sand"),
+    "min_run_time": (300, 0, 7200, 30, UNIT_SECOND, "mdi:timer-lock-outline"),
+    "min_power": (300, 50, 10000, 50, UNIT_WATT, "mdi:solar-power"),
+    "window_start": (8, 0, 23, 1, UNIT_HOUR, "mdi:clock-start"),
+    "window_stop": (17, 0, 23, 1, UNIT_HOUR, "mdi:clock-end"),
+    "retry_time": (900, 60, 7200, 60, UNIT_SECOND, "mdi:timer-refresh-outline"),
+}
 
 CONF_REBALANCING = "phase_rebalancing"
 CONF_REBALANCE_THRESHOLD = "rebalance_threshold"
@@ -979,6 +1009,26 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_REBALANCE_THRESHOLD, default=300): cv.float_range(
                 min=0
             ),
+            # Charges the batteries of single phase TL-XH units from the grid to
+            # make room for production that would otherwise be curtailed.
+            cv.Optional(CONF_ABSORBER): cv.Schema(
+                {
+                    cv.GenerateID(): cv.declare_id(GrowattAbsorber),
+                    cv.Required(CONF_MODE): select.select_schema(
+                        GrowattAbsorberSelect, icon="mdi:battery-sync"
+                    ),
+                    cv.Optional("status"): text_sensor.text_sensor_schema(
+                        icon="mdi:battery-sync-outline"
+                    ),
+                    **{
+                        cv.Optional(k): _box_number(
+                            GrowattAbsorberNumber, unit_of_measurement=u, icon=i
+                        )
+                        for k, (_d, _lo, _hi, _s, u, i)
+                        in ABSORBER_SETTINGS.items()
+                    },
+                }
+            ),
             cv.Optional("controller_state"): text_sensor.text_sensor_schema(
                 icon="mdi:tune"
             ),
@@ -1187,6 +1237,29 @@ async def to_code(config):
         if key in config:
             ts = await text_sensor.new_text_sensor(config[key])
             cg.add(setter(ts))
+
+    if CONF_ABSORBER in config:
+        conf = config[CONF_ABSORBER]
+        absorber = cg.new_Pvariable(conf[CONF_ID])
+        cg.add(absorber.set_parent(hub))
+        cg.add(hub.set_absorber(absorber))
+        sel = await select.new_select(conf[CONF_MODE], options=ABSORBER_MODES)
+        cg.add(sel.set_parent(absorber))
+        cg.add(absorber.set_mode_select(sel))
+        if "status" in conf:
+            ts = await text_sensor.new_text_sensor(conf["status"])
+            cg.add(absorber.set_status_text_sensor(ts))
+        for field, (key, (default, lo, hi, step, _u, _i)) in enumerate(
+            ABSORBER_SETTINGS.items()
+        ):
+            cg.add(absorber.set_default(field, default))
+            if key in conf:
+                num = await number.new_number(
+                    conf[key], min_value=lo, max_value=hi, step=step
+                )
+                cg.add(num.set_parent(absorber))
+                cg.add(num.set_field(field))
+                cg.add(absorber.set_setting_number(field, num))
 
     if CONF_GRID_POWER_SENSOR_ID in config:
         bs = await cg.get_variable(config[CONF_GRID_POWER_SENSOR_ID])
