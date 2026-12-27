@@ -4,6 +4,7 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -12,25 +13,20 @@ namespace growatt_master {
 
 static const char *const TAG = "growatt_absorber";
 static const uint8_t ABS_PREFS_VERSION = 1;
+static const uint8_t ABS_SAVED_VERSION = 2;
 
 // Must match ABSORBER_MODES in __init__.py.
 static const char *const MODES[ABSORB_MODE_COUNT] = {"Off", "Monitor", "Active"};
 
-// Active power rate of an engaged unit. The value the behaviour was measured
-// at; the unit does not feed the grid while its battery takes everything.
-static const float ENGAGED_POWER_RATE = 2.0f;
-// Below this a unit has no output worth taking away before charging it.
-static const float FEEDING_W = 150.0f;
-// The charge rate limits PV as well, so it always stays this far above it.
+// Output above this means the battery does not take all of the unit's sun.
+static const float FEEDING_W = 50.0f;
+// What PV gives above the charge rate leaves on the AC side, so the rate always
+// stays this far above PV: own sun first.
 static const uint8_t PV_MARGIN_PCT = 2;
 // Changes smaller than this are not worth a register write.
 static const uint8_t RATE_DEADBAND_PCT = 2;
 // The meter shows the result of a change after about 5 s.
 static const uint32_t REACT_MS = 8000;
-// How long the output of a unit stays down after it was lowered or released.
-// On the way back to grid first a unit whose rate had been raised meanwhile
-// fed 540 W into the grid.
-static const uint32_t HOLD_MS = 120000;
 static const uint32_t IDLE_MS = 120000;
 static const uint32_t SILENT_MS = 90000;
 static const uint8_t OP_TRIES = 3;
@@ -40,12 +36,9 @@ static const float SOC_HYSTERESIS = 2.0f;
 // PV below this is dusk, not production.
 static const float MIN_PV_W = 50.0f;
 
-// Register groups an engaged unit differs in. Windows use
-// OP_WINDOW + mode * PERIOD_COUNT + period.
+// Register groups an engaged unit differs in.
 static const uint8_t OP_CHARGE_RATE = 0;
 static const uint8_t OP_AC_CHARGE = 1;
-static const uint8_t OP_WINDOW = 2;
-static const uint8_t OWN_WINDOW = (uint8_t) MODE_BATTERY_FIRST * PERIOD_COUNT;
 
 static uint32_t stamp(uint32_t now) { return now == 0 ? 1 : now; }
 
@@ -76,9 +69,13 @@ void GrowattAbsorber::setup() {
     u.slot = (uint8_t) i;
     u.pref = global_preferences->make_preference<AbsorberSaved>(base + i);
     AbsorberSaved s{};
-    if (u.pref.load(&s) && s.version == ABS_PREFS_VERSION && s.engaged) {
+    if (u.pref.load(&s) && s.version == ABS_SAVED_VERSION && s.engaged) {
       u.saved = s;
       u.state = UNIT_RELEASING;
+      // Production still fills the room it made. The first step starts from
+      // the rate read back from the unit.
+      u.winding_down = s.ac_charge == 0;
+      u.target_rate = 100;
       ESP_LOGW(TAG, "slot %u: was charging from the grid at the last reboot, "
                "restoring its settings", (unsigned) i);
     }
@@ -99,7 +96,7 @@ void GrowattAbsorber::save_prefs_() {
 // Synced at once: the default flash write interval is a minute, and a reboot
 // inside it would forget what the unit has to go back to.
 void GrowattAbsorber::save_unit_(AbsorbUnit &u) {
-  u.saved.version = ABS_PREFS_VERSION;
+  u.saved.version = ABS_SAVED_VERSION;
   u.pref.save(&u.saved);
   global_preferences->sync();
 }
@@ -135,10 +132,10 @@ void GrowattAbsorberSelect::control(const std::string &value) {
 
 void GrowattAbsorber::dump_config() {
   ESP_LOGCONFIG(TAG, "Absorber: %s, up to %.0f W per battery below %.0f%% SOC, "
-                "%.0f W at 100%%, window %02.0f:00-%02.0f:00",
+                "%.0f W at 100%%, %.0f min clear of a window's ends",
                 MODES[this->mode_], this->val_(ABS_MAX_GRID_POWER),
                 this->val_(ABS_MAX_SOC), this->val_(ABS_FULL_CHARGE_POWER),
-                this->val_(ABS_WINDOW_START), this->val_(ABS_WINDOW_STOP));
+                this->val_(ABS_WINDOW_MARGIN));
 }
 
 void GrowattAbsorber::status_(const char *text) {
@@ -153,6 +150,42 @@ void GrowattAbsorber::status_(const char *text) {
 bool GrowattAbsorber::ready_(const AbsorbUnit &u) const {
   return u.inv->is_enabled() && u.inv->is_online() && u.inv->ident_trusted() &&
          u.inv->settings_read();
+}
+
+int GrowattAbsorber::minute_of_day_() const {
+#ifdef USE_TIME
+  if (this->clock_ != nullptr) {
+    ESPTime t = this->clock_->now();
+    if (t.is_valid())
+      return t.hour * 60 + t.minute;
+  }
+#endif
+  return -1;
+}
+
+// Whether the unit is inside one of its own battery first windows, at least
+// margin minutes from either end: its clock is not ours, and the charging has
+// to be wound down before the window closes.
+bool GrowattAbsorber::battery_first_(const GrowattInverter *inv,
+                                     int margin) const {
+  static const int DAY = 24 * 60;
+  int now = this->minute_of_day_();
+  if (now < 0)
+    return false;
+  for (uint8_t p = 0; p < PERIOD_COUNT; p++) {
+    if (!inv->get_window_enabled(MODE_BATTERY_FIRST, p))
+      continue;
+    int start = inv->get_window_part(MODE_BATTERY_FIRST, p, PART_START_HOUR) * 60 +
+                inv->get_window_part(MODE_BATTERY_FIRST, p, PART_START_MIN);
+    int stop = inv->get_window_part(MODE_BATTERY_FIRST, p, PART_STOP_HOUR) * 60 +
+               inv->get_window_part(MODE_BATTERY_FIRST, p, PART_STOP_MIN);
+    // Counted from the start, so a window across midnight needs no case.
+    int length = (stop - start + DAY) % DAY;
+    int into = (now - start + DAY) % DAY;
+    if (into >= margin && into < length - margin)
+      return true;
+  }
+  return false;
 }
 
 bool GrowattAbsorber::usable_(const AbsorbUnit &u, uint32_t now,
@@ -175,6 +208,14 @@ bool GrowattAbsorber::usable_(const AbsorbUnit &u, uint32_t now,
     *why = "did not respond, waiting";
     return false;
   }
+  if (this->minute_of_day_() < 0) {
+    *why = "clock not set";
+    return false;
+  }
+  if (!this->battery_first_(inv, (int) this->val_(ABS_WINDOW_MARGIN))) {
+    *why = "not in a battery first window";
+    return false;
+  }
   float limit = this->val_(ABS_MAX_SOC);
   float stop = inv->get_setting(SET_BF_STOP_SOC);
   if (stop > 0 && stop < limit)
@@ -183,6 +224,13 @@ bool GrowattAbsorber::usable_(const AbsorbUnit &u, uint32_t now,
     limit -= SOC_HYSTERESIS;
   if (std::isnan(inv->get_battery_soc()) || inv->get_battery_soc() >= limit) {
     *why = "battery full";
+    return false;
+  }
+  // The rate cannot go higher and the unit still sends sun out.
+  float out = inv->get_grid_power();
+  if (u.state == UNIT_IDLE && inv->get_setting(SET_BF_CHARGE_RATE) >= 100 &&
+      !std::isnan(out) && out > FEEDING_W) {
+    *why = "takes no more than its own sun";
     return false;
   }
   *why = "";
@@ -289,8 +337,7 @@ uint8_t GrowattAbsorber::rate_for_(const AbsorbUnit &u, float draw_w) const {
 bool GrowattAbsorber::holds(const GrowattInverter *inv) const {
   for (auto &u : this->units_)
     if (u.inv == inv)
-      return u.state != UNIT_IDLE ||
-             (u.held_since != 0 && millis() - u.held_since < HOLD_MS);
+      return u.state != UNIT_IDLE;
   return false;
 }
 
@@ -313,17 +360,12 @@ void GrowattAbsorber::engage_(AbsorbUnit &u, float draw_w, uint32_t now) {
   s.engaged = 1;
   s.charge_rate = (uint8_t) inv->get_setting(SET_BF_CHARGE_RATE);
   s.ac_charge = inv->get_ac_charge();
-  for (uint8_t m = 0; m < MODE_COUNT; m++)
-    for (uint8_t p = 0; p < PERIOD_COUNT; p++)
-      if (inv->get_window_enabled(m, p))
-        s.windows |= 1u << (m * PERIOD_COUNT + p);
-  for (uint8_t k = 0; k < PART_COUNT; k++)
-    s.window[k] = inv->get_window_part(MODE_BATTERY_FIRST, 0, k);
   u.saved = s;
   this->save_unit_(u);
 
   u.state = UNIT_ENGAGED;
   u.converged = false;
+  u.winding_down = false;
   u.op = -1;
   u.op_tries = 0;
   u.op_retry_at = 0;
@@ -331,14 +373,16 @@ void GrowattAbsorber::engage_(AbsorbUnit &u, float draw_w, uint32_t now) {
   u.engaged_at = u.adjusted_at = u.last_need = now;
   u.silent_since = 0;
   u.blocked_since = 0;
-  inv->apply_power_rate(ENGAGED_POWER_RATE);
   ESP_LOGI(TAG, "slot %u on L%u: charging from the grid, %.0f W wanted, SOC "
            "%.0f%%, charge rate %u%% -> %u%%",
            u.slot, inv->get_phase() + 1, draw_w, inv->get_battery_soc(),
            s.charge_rate, u.target_rate);
 }
 
-void GrowattAbsorber::release_(AbsorbUnit &u, const char *why, uint32_t now) {
+void GrowattAbsorber::release_(AbsorbUnit &u, const char *why, uint32_t now,
+                               bool at_once) {
+  if (at_once)
+    u.winding_down = false;
   if (u.state != UNIT_ENGAGED)
     return;
   u.state = UNIT_RELEASING;
@@ -346,17 +390,49 @@ void GrowattAbsorber::release_(AbsorbUnit &u, const char *why, uint32_t now) {
   u.op = -1;
   u.op_tries = 0;
   u.op_retry_at = 0;
-  u.held_since = stamp(now);
+  u.winding_down = !at_once && u.saved.ac_charge == 0 &&
+                   this->draw_(u) > this->val_(ABS_RELEASE_STEP);
+  // From what it really draws: the battery may take less than the rate allows,
+  // and steps above that would change nothing.
+  if (u.winding_down)
+    u.target_rate = std::min(u.target_rate, this->rate_for_(u, this->draw_(u)));
   ESP_LOGI(TAG, "slot %u: releasing after %u s, %s", u.slot,
            (unsigned) ((now - u.engaged_at) / 1000), why);
 }
 
-void GrowattAbsorber::release_all(const char *why) {
+// Cutting 2.5 kW of charging at once exported 300 to 900 W for several seconds:
+// the production it had made room for needs time to come down.
+void GrowattAbsorber::wind_down_(AbsorbUnit &u, uint32_t now) {
+  // After a reboot the target is only a guess, and AC charge may never have been
+  // switched on.
+  u.target_rate = std::min(u.target_rate,
+                           (uint8_t) u.inv->get_setting(SET_BF_CHARGE_RATE));
+  uint8_t low = this->rate_for_(u, 0);
+  if (u.target_rate <= low || !u.inv->get_ac_charge() ||
+      this->draw_(u) <= this->val_(ABS_RELEASE_STEP)) {
+    u.winding_down = false;
+    return;
+  }
+  // An export means the hub is still catching up with the previous step. Not
+  // forever: the window may be about to close.
+  uint8_t p = u.inv->get_phase();
+  bool exporting = p < 3 && this->export_since_[p] != 0;
+  if (now - u.adjusted_at <
+      (exporting ? std::max(REACT_MS, this->ms_(ABS_STEP_INTERVAL)) : REACT_MS))
+    return;
+  long step = lroundf(this->val_(ABS_RELEASE_STEP) * 100.0f /
+                      this->val_(ABS_FULL_CHARGE_POWER));
+  long next = (long) u.target_rate - std::max(1L, step);
+  u.target_rate = (uint8_t) std::max(next, (long) low);
+  u.adjusted_at = now;
+}
+
+void GrowattAbsorber::release_all(const char *why, bool at_once) {
   // Whatever was pending belongs to a situation that is over.
   for (uint8_t p = 0; p < 3; p++)
     this->need_since_[p] = this->import_since_[p] = this->export_since_[p] = 0;
   for (auto &u : this->units_)
-    this->release_(u, why, millis());
+    this->release_(u, why, millis(), at_once);
 }
 
 void GrowattAbsorber::adjust_(AbsorbUnit &u, float delta_w, const char *why,
@@ -421,7 +497,7 @@ void GrowattAbsorber::run_engaged_(AbsorbUnit &u, float err, float need,
     this->adjust_(u, idle / 2.0f - err, "exporting", now);
     return;
   }
-  // PV caught up with the charge rate, which would now curtail it.
+  // PV caught up with the charge rate, and the rest leaves on the AC side.
   uint8_t floor_rate = this->rate_for_(u, 0);
   if (floor_rate > u.target_rate) {
     this->adjust_(u, this->val_(ABS_FULL_CHARGE_POWER) * RATE_DEADBAND_PCT /
@@ -445,16 +521,31 @@ void GrowattAbsorber::run_engaged_(AbsorbUnit &u, float err, float need,
 }
 
 void GrowattAbsorber::plan(const float *err, uint32_t now) {
+  float import_thr = this->hub_->get_setting(HUB_IMPORT_THRESHOLD);
+  float export_thr = this->hub_->get_setting(HUB_EXPORT_THRESHOLD);
+  for (uint8_t p = 0; p < 3; p++)
+    if (std::isnan(err[p]))
+      return;
+  // In every mode: a unit may still be winding down after a switch to Off.
+  for (uint8_t p = 0; p < 3; p++) {
+    if (err[p] >= -export_thr)
+      this->export_since_[p] = 0;
+    else if (this->export_since_[p] == 0)
+      this->export_since_[p] = stamp(now);
+    if (err[p] <= import_thr)
+      this->import_since_[p] = 0;
+    else if (this->import_since_[p] == 0)
+      this->import_since_[p] = stamp(now);
+  }
   if (this->mode_ == ABSORB_OFF) {
     this->status_("off");
     return;
   }
-  float import_thr = this->hub_->get_setting(HUB_IMPORT_THRESHOLD);
-  float export_thr = this->hub_->get_setting(HUB_EXPORT_THRESHOLD);
   float tol = this->val_(ABS_IMPORT_TOLERANCE);
 
   bool want[3]{};       // more import is useful on this phase
   float target[3]{};    // import to aim for there
+  bool to_battery[3]{}; // an export only the battery can take
   float total = 0;
   bool production = false;
   for (auto &u : this->units_) {
@@ -466,18 +557,6 @@ void GrowattAbsorber::plan(const float *err, uint32_t now) {
   }
 
   for (uint8_t p = 0; p < 3; p++) {
-    if (std::isnan(err[p]))
-      return;
-    bool exp = err[p] < -export_thr;
-    if (!exp)
-      this->export_since_[p] = 0;
-    else if (this->export_since_[p] == 0)
-      this->export_since_[p] = stamp(now);
-    if (err[p] <= import_thr)
-      this->import_since_[p] = 0;
-    else if (this->import_since_[p] == 0)
-      this->import_since_[p] = stamp(now);
-
     float t = 0;
     float room = this->source_room_(p, &t);
     total = std::max(total, t);
@@ -486,7 +565,7 @@ void GrowattAbsorber::plan(const float *err, uint32_t now) {
     // Without a throttled source, an export only the battery can take: every
     // unit that could be cut is already at its minimum.
     if (!want[p] && production && err[p] < -std::max(export_thr, import_thr)) {
-      want[p] = true;
+      want[p] = to_battery[p] = true;
       target[p] = std::min(tol, import_thr);
     }
   }
@@ -494,23 +573,38 @@ void GrowattAbsorber::plan(const float *err, uint32_t now) {
   // Room on one phase is worth nothing to a three phase unit while another
   // stays pinned, so either every pinned phase has a battery or none is used.
   // A battery that is engaged but at its limit counts as "cannot".
-  bool covered = true;
   AbsorbUnit *cand[3]{};
+  bool can[3]{};
+  float ceiling = INFINITY;  // the tightest phase nothing can be done about
   for (uint8_t p = 0; p < 3; p++) {
+    can[p] = true;
+    if (err[p] >= tol)
+      continue;  // wide open as it is
+    AbsorbUnit *e = this->engaged_on_(p);
+    if (e != nullptr && (!e->converged || this->can_draw_more_(*e, now) ||
+                         now - e->adjusted_at < REACT_MS))
+      continue;
+    cand[p] = this->unit_on_(p, now);
+    can[p] = cand[p] != nullptr;
+    if (!can[p])
+      ceiling = std::min(ceiling, std::max(err[p], 0.0f));
+  }
+  bool covered = true;
+  for (uint8_t p = 0; p < 3; p++) {
+    // More room than the pinned phase has would only be imported. Without this
+    // the others kept opening and closing it for as long as that phase stood
+    // just above its own target.
+    if (want[p] && can[p] && !to_battery[p] && target[p] > ceiling) {
+      target[p] = ceiling;
+      want[p] = err[p] < target[p] / 2.0f;
+    }
     if (!want[p]) {
       this->need_since_[p] = 0;
       continue;
     }
     if (this->need_since_[p] == 0)
       this->need_since_[p] = stamp(now);
-    AbsorbUnit *e = this->engaged_on_(p);
-    bool ok = e != nullptr && (!e->converged || this->can_draw_more_(*e, now) ||
-                               now - e->adjusted_at < REACT_MS);
-    if (!ok) {
-      cand[p] = this->unit_on_(p, now);
-      ok = cand[p] != nullptr;
-    }
-    if (!ok) {
+    if (!can[p]) {
       covered = false;
       ESP_LOGD(TAG, "  L%u at %+.0f W needs a battery and has none", p + 1,
                err[p]);
@@ -530,44 +624,19 @@ void GrowattAbsorber::plan(const float *err, uint32_t now) {
 
   for (uint8_t p = 0; p < 3 && covered; p++) {
     AbsorbUnit *u = cand[p];
-    if (u == nullptr ||
+    if (u == nullptr || !want[p] ||
         now - this->need_since_[p] < this->ms_(ABS_CONFIRM_TIME))
       continue;
     GrowattInverter *inv = u->inv;
     float need = target[p] - err[p];
-    float out = inv->get_grid_power();
-    // Its own sun first: what the unit feeds in now stays in its battery, at no
-    // import and with a single register.
-    bool feeding = !std::isnan(out) && out > FEEDING_W &&
-                   inv->get_power_percent() > inv->get_min_power_rate();
     if (this->mode_ == ABSORB_MONITOR) {
       if (this->monitor_log_[p] == 0 ||
           now - this->monitor_log_[p] >= MONITOR_LOG_MS) {
         this->monitor_log_[p] = stamp(now);
-        ESP_LOGI(TAG, "monitor: L%u at %+.0f W, %.0f W curtailed -> would %s slot "
-                 "%u (SOC %.0f%%, feeding %.0f W) by %.0f W", p + 1, err[p], total,
-                 feeding ? "lower the output of" : "charge from the grid with",
-                 u->slot, inv->get_battery_soc(), std::isnan(out) ? 0.0f : out,
-                 feeding ? std::min(out, need) : need);
+        ESP_LOGI(TAG, "monitor: L%u at %+.0f W, %.0f W curtailed -> would charge slot "
+                 "%u (SOC %.0f%%) from the grid with %.0f W", p + 1, err[p], total,
+                 u->slot, inv->get_battery_soc(), need);
       }
-      continue;
-    }
-    if (feeding) {
-      if (!inv->may_move(-1, now, 0) || inv->since_last_move(now) <
-                                            this->ms_(ABS_STEP_INTERVAL))
-        continue;
-      float step = 1.0f, from = inv->get_power_percent();
-      if (inv->has_valid_normal_power()) {
-        float per_pct = inv->get_normal_power() / 100.0f;
-        step = std::max(1.0f, ceilf(std::min(out, need) / per_pct));
-        // From what it really feeds: a setpoint far above that would take many
-        // steps before the first one has any effect.
-        from = std::min(from, ceilf(out / per_pct));
-      }
-      inv->apply_power_rate(from - step);
-      u->held_since = stamp(now);
-      ESP_LOGI(TAG, "slot %u on L%u: own sun into its battery first, output "
-               "%.0f%% to %u%%", u->slot, p + 1, from, inv->get_power_percent());
       continue;
     }
     this->engage_(*u, need, now);
@@ -591,76 +660,32 @@ void GrowattAbsorber::plan(const float *err, uint32_t now) {
 // ---------------------------- register changes ----------------------------
 
 bool GrowattAbsorber::matches_(const AbsorbUnit &u, uint8_t op) const {
-  GrowattInverter *inv = u.inv;
-  bool on = u.state == UNIT_ENGAGED;
+  bool on = u.state == UNIT_ENGAGED || u.winding_down;
   if (op == OP_CHARGE_RATE)
-    return (uint8_t) inv->get_setting(SET_BF_CHARGE_RATE) ==
+    return (uint8_t) u.inv->get_setting(SET_BF_CHARGE_RATE) ==
            (on ? u.target_rate : u.saved.charge_rate);
-  if (op == OP_AC_CHARGE)
-    return inv->get_ac_charge() == (on || u.saved.ac_charge != 0);
-  uint8_t w = op - OP_WINDOW;
-  uint8_t m = w / PERIOD_COUNT, p = w % PERIOD_COUNT;
-  bool enabled = on ? w == OWN_WINDOW : (u.saved.windows & (1u << w)) != 0;
-  if (inv->get_window_enabled(m, p) != enabled)
-    return false;
-  if (w != OWN_WINDOW)
-    return true;
-  uint8_t part[PART_COUNT] = {(uint8_t) this->val_(ABS_WINDOW_START), 0,
-                              (uint8_t) this->val_(ABS_WINDOW_STOP), 0};
-  for (uint8_t k = 0; k < PART_COUNT; k++)
-    if (inv->get_window_part(m, p, k) != (on ? part[k] : u.saved.window[k]))
-      return false;
-  return true;
+  return u.inv->get_ac_charge() == (on || u.saved.ac_charge != 0);
 }
 
 // Order matters. Engaging, the charge rate is in place before anything can draw
 // from the grid. Releasing, AC charge goes first, which stops the draw, and the
-// high charge rate last. Our own window is the last to open and the first to
-// close, because the firmware refuses enabled windows of two modes that overlap.
+// high charge rate last.
 int8_t GrowattAbsorber::next_op_(const AbsorbUnit &u) const {
-  static const uint8_t WINDOWS = MODE_COUNT * PERIOD_COUNT;
-  bool on = u.state == UNIT_ENGAGED;
+  bool on = u.state == UNIT_ENGAGED || u.winding_down;
   uint8_t first = on ? OP_CHARGE_RATE : OP_AC_CHARGE;
   uint8_t last = on ? OP_AC_CHARGE : OP_CHARGE_RATE;
   if (!this->matches_(u, first))
     return first;
-  if (on && !this->matches_(u, last))
-    return last;
-  if (!on && !this->matches_(u, OP_WINDOW + OWN_WINDOW))
-    return OP_WINDOW + OWN_WINDOW;
-  for (uint8_t w = 0; w < WINDOWS; w++)
-    if (w != OWN_WINDOW && !this->matches_(u, OP_WINDOW + w))
-      return OP_WINDOW + w;
-  if (on && !this->matches_(u, OP_WINDOW + OWN_WINDOW))
-    return OP_WINDOW + OWN_WINDOW;
-  if (!on && !this->matches_(u, last))
-    return last;
-  return -1;
+  return this->matches_(u, last) ? -1 : last;
 }
 
 bool GrowattAbsorber::issue_(AbsorbUnit &u, uint8_t op) {
-  GrowattInverter *inv = u.inv;
-  bool on = u.state == UNIT_ENGAGED;
-  bool ok;
-  if (op == OP_CHARGE_RATE) {
-    ok = inv->set_setting(SET_BF_CHARGE_RATE,
-                          on ? u.target_rate : u.saved.charge_rate);
-  } else if (op == OP_AC_CHARGE) {
-    ok = inv->set_ac_charge(on || u.saved.ac_charge != 0);
-  } else {
-    uint8_t w = op - OP_WINDOW;
-    uint8_t m = w / PERIOD_COUNT, p = w % PERIOD_COUNT;
-    if (w == OWN_WINDOW) {
-      uint8_t part[PART_COUNT] = {(uint8_t) this->val_(ABS_WINDOW_START), 0,
-                                  (uint8_t) this->val_(ABS_WINDOW_STOP), 0};
-      for (uint8_t k = 0; k < PART_COUNT; k++)
-        inv->set_window_part(m, p, k, on ? part[k] : u.saved.window[k]);
-    }
-    inv->set_window_enabled(
-        m, p, on ? w == OWN_WINDOW : (u.saved.windows & (1u << w)) != 0);
-    ok = inv->apply_window(m, p);
-  }
-  inv->publish_settings();
+  bool on = u.state == UNIT_ENGAGED || u.winding_down;
+  bool ok = op == OP_CHARGE_RATE
+                ? u.inv->set_setting(SET_BF_CHARGE_RATE,
+                                     on ? u.target_rate : u.saved.charge_rate)
+                : u.inv->set_ac_charge(on || u.saved.ac_charge != 0);
+  u.inv->publish_settings();
   this->writes_++;
   return ok;
 }
@@ -698,7 +723,13 @@ void GrowattAbsorber::converge_(AbsorbUnit &u, uint32_t now) {
     }
   } else {
     u.op_tries = 0;
+    if (u.winding_down)
+      this->wind_down_(u, now);
     op = this->next_op_(u);
+    if (op < 0 && u.winding_down) {
+      u.op = -1;  // this step is in place, the next one is not due yet
+      return;
+    }
   }
 
   if (op < 0) {
@@ -708,7 +739,6 @@ void GrowattAbsorber::converge_(AbsorbUnit &u, uint32_t now) {
     u.converged = true;
     if (u.state == UNIT_RELEASING) {
       u.state = UNIT_IDLE;
-      u.held_since = stamp(now);
       u.saved = AbsorberSaved{};
       this->save_unit_(u);
       ESP_LOGI(TAG, "slot %u: back to its own settings", u.slot);

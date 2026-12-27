@@ -763,7 +763,7 @@ void GrowattHub::control_power_() {
     if (now - this->last_step_ >= this->step_interval_) {
       this->last_step_ = now;
       if (this->absorber_ != nullptr)
-        this->absorber_->release_all("off grid");
+        this->absorber_->release_all("off grid", true);
       this->set_all_(this->offgrid_rate_, "off grid, all inverters at maximum");
     }
     return;

@@ -5,6 +5,9 @@
 #include "esphome/components/number/number.h"
 #include "esphome/components/select/select.h"
 #include "esphome/components/text_sensor/text_sensor.h"
+#ifdef USE_TIME
+#include "esphome/components/time/real_time_clock.h"
+#endif
 #include <vector>
 
 namespace esphome {
@@ -17,16 +20,14 @@ class GrowattInverter;
 // would otherwise be curtailed or exported.
 //
 // A three phase unit without a battery is held back by whichever phase has the
-// least import. Once a battery on that phase has stopped feeding the grid and
-// is still charging from its own panels only, the last thing that can make room
-// there is charging it from the grid. That is what this does: it creates the
-// room, and the hub's normal increase pass fills it.
+// least import. Charging a battery on that phase from the grid makes room
+// there, and the hub's normal increase pass fills it.
 //
-// Measured on a MIN 6000TL-XH (2026-12-26): AC charge does nothing while a grid
-// first window is active, at any rate. Under battery first the charge rate
-// limits PV and grid charging together, linearly, at about 50 W per percent,
-// and the unit follows a change within 5 s. So engaging a unit means swapping
-// its windows, and the charge rate is the actuator.
+// Works only inside a battery first window that something else has set: there
+// the panels already charge the battery first, and AC charge has no effect
+// anywhere else. The windows are never written here. Inside one, the only two
+// things that change are AC charge and the battery first charge rate, at about
+// 50 W per percent (measured on a MIN 6000TL-XH, 2026-12-26 and 27).
 enum AbsorbMode : uint8_t {
   ABSORB_OFF = 0,
   ABSORB_MONITOR,  // decides and logs, writes nothing
@@ -48,9 +49,11 @@ enum AbsorbSetting : uint8_t {
   ABS_CONFIRM_TIME,      // s a need must persist before engaging
   ABS_MIN_RUN_TIME,      // s engaged at least
   ABS_MIN_POWER,         // W of curtailed power worth engaging for
-  ABS_WINDOW_START,      // h, battery first window while engaged
-  ABS_WINDOW_STOP,       // h
+  ABS_RESERVED_11,       // was a window start hour
+  ABS_RESERVED_12,       // was a window stop hour
   ABS_RETRY_TIME,        // s a unit is left alone after it did not respond
+  ABS_WINDOW_MARGIN,     // min kept clear at both ends of a window
+  ABS_RELEASE_STEP,      // W per step when the charging is wound down
   ABS_SETTING_COUNT,
 };
 
@@ -71,9 +74,7 @@ struct AbsorberSaved {
   uint8_t engaged;
   uint8_t charge_rate;
   uint8_t ac_charge;
-  uint16_t windows;     // bit mode * PERIOD_COUNT + period: enabled
-  uint8_t window[4];    // battery first period 1, by WindowPart
-  uint8_t reserved[6];
+  uint8_t reserved[12];
 } __attribute__((packed));
 
 enum AbsorbState : uint8_t {
@@ -87,7 +88,8 @@ struct AbsorbUnit {
   uint8_t slot{0};
   uint8_t state{UNIT_IDLE};
   bool converged{false};      // registers match what the state asks for
-  uint8_t target_rate{0};     // charge rate while engaged, %
+  uint8_t target_rate{0};     // charge rate while engaged or winding down, %
+  bool winding_down{false};   // releasing, still charging from the grid
   AbsorberSaved saved{};
   ESPPreferenceObject pref;
 
@@ -102,7 +104,6 @@ struct AbsorbUnit {
   uint32_t last_need{0};
   uint32_t silent_since{0};   // asked to draw, does not; 0 = responding
   uint32_t blocked_since{0};  // 0 = not blocked
-  uint32_t held_since{0};     // output kept down until this ages out; 0 = no
 };
 
 class GrowattAbsorber {
@@ -115,13 +116,17 @@ class GrowattAbsorber {
   void tick(uint32_t now);
   // Every control step with a live meter. err: positive = import.
   void plan(const float *err, uint32_t now);
-  void release_all(const char *why);
+  // at_once skips winding down, for when there is no grid to charge from.
+  void release_all(const char *why, bool at_once = false);
 
-  // The hub must not raise this unit's output.
+  // The hub must not move this unit's output: it is charging from the grid.
   bool holds(const GrowattInverter *inv) const;
   // A small, short export the battery on that phase is already picking up.
   bool defers_export(uint8_t phase, float exported, uint32_t now) const;
 
+#ifdef USE_TIME
+  void set_clock(time::RealTimeClock *clock) { this->clock_ = clock; }
+#endif
   void set_mode(uint8_t mode);
   void set_setting(uint8_t field, float value);
   void set_default(uint8_t field, float v) {
@@ -141,6 +146,8 @@ class GrowattAbsorber {
   void save_prefs_();
   void save_unit_(AbsorbUnit &u);
   bool ready_(const AbsorbUnit &u) const;
+  int minute_of_day_() const;
+  bool battery_first_(const GrowattInverter *inv, int margin) const;
   bool usable_(const AbsorbUnit &u, uint32_t now, const char **why) const;
   AbsorbUnit *unit_on_(uint8_t phase, uint32_t now);
   AbsorbUnit *engaged_on_(uint8_t phase) const;
@@ -150,7 +157,8 @@ class GrowattAbsorber {
   uint8_t rate_for_(const AbsorbUnit &u, float draw_w) const;
 
   void engage_(AbsorbUnit &u, float draw_w, uint32_t now);
-  void release_(AbsorbUnit &u, const char *why, uint32_t now);
+  void release_(AbsorbUnit &u, const char *why, uint32_t now, bool at_once = false);
+  void wind_down_(AbsorbUnit &u, uint32_t now);
   void adjust_(AbsorbUnit &u, float delta_w, const char *why, uint32_t now);
   void run_engaged_(AbsorbUnit &u, float err, float need, uint32_t now);
   void converge_(AbsorbUnit &u, uint32_t now);
@@ -160,6 +168,9 @@ class GrowattAbsorber {
   void status_(const char *text);
 
   GrowattHub *hub_{nullptr};
+#ifdef USE_TIME
+  time::RealTimeClock *clock_{nullptr};
+#endif
   uint8_t mode_{ABSORB_OFF};
   float values_[ABS_SETTING_COUNT]{};
   number::Number *nums_[ABS_SETTING_COUNT]{};

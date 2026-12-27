@@ -883,33 +883,45 @@ inverter out of automatic control without removing it from the configuration.
 ### The battery absorber
 
 A three phase unit without a battery stops at the phase with the least import.
-`growatt_absorber` makes room there: it first lowers what a single phase TL-XH
-on that phase feeds in, so its sun stays in its own battery, and only then
-charges that battery from the grid. It never raises the throttled unit itself;
+`growatt_absorber` makes room there by charging the battery of a single phase
+TL-XH on that phase from the grid. It never raises the throttled unit itself;
 the normal increase pass fills the room. Every short phase needs a battery that
-can still take more, or nothing happens. The same mechanism takes an export
-that no reduction can remove.
+can still take more, or nothing new is engaged, and the other phases never open
+further than the tightest phase nobody can help. The same mechanism takes an
+export that no reduction can remove.
 
-It has three modes, `Off` (default), `Monitor` (logs decisions, writes nothing)
-and `Active`. The voltage cuts, the meter offline handling and off grid mode
-never wait for it; only the export cut does, within `export_tolerance` and
+It only works inside a battery first window and never writes one. The windows
+are set from outside (battery first from sunrise to sunset, grid first at
+night). Inside them the panels already charge the battery first, and the
+absorber moves two registers only: AC charge and the battery first charge rate.
+With nothing to absorb, a unit sits at its own settings, meant to be 100 % with
+AC charge off. The window is known from the unit's own window registers and the
+`time_id` clock, less `window_margin` at both ends; without a valid clock
+nothing is engaged.
+
+Three modes: `Off` (default), `Monitor` (logs decisions, writes nothing) and
+`Active`. The voltage cuts, the meter offline handling and off grid mode never
+wait for it; only the export cut does, within `export_tolerance` and
 `export_time`, and only while a battery on that phase can still draw more.
 
-Measured on a MIN 6000TL-XH, 2026-12-26, and the reason it works this way:
+Releasing lowers the charge rate by `release_step` every 8 s, or every
+`step_interval` while that phase exports, then switches AC charge off, then
+restores the saved rate. After a reboot in the middle it does the same from the
+rate it reads back. Off grid skips the steps.
+
+Measured on a MIN 6000TL-XH, 2026-12-26 and 27, and the reason it works this way:
 
 - AC charge (3049) has no effect while a grid first window is active, at charge
   rates from 10 to 60 %. Under a battery first window it charges from the grid,
   but only above what PV already gives: nothing at 10 %, about 240 W at 15 %.
-- The charge rate (3047) limits PV and grid charging together, about 50.3 W per
+- The charge rate (3047) limits PV and grid charging together, about 50 W per
   percent, and the unit follows within 5 s. 100 % would be about 5 kW
-  (extrapolated). Too low a rate curtails the panels, under grid first as well,
-  so it is never set below PV plus a margin.
+  (extrapolated). Under battery first, PV above the charge rate is not lost, it
+  leaves on the AC side; the rate is kept above PV so own sun goes first.
 - An active power rate of 2..9 % does not limit AC charging.
-- Back in grid first the unit feeds in at whatever its active power rate had
-  been raised to meanwhile (540 W exported for 10 s), so the hub may not raise
-  the rate while a unit is engaged and for two minutes after.
+- Cutting the charging at once exported 300 to 940 W for some seconds.
 
-Engaging therefore means swapping the windows, one confirmed write at a time.
+Not measured: high PV, a nearly full battery, more than one unit at a time.
 Whether these writes wear an EEPROM, and whether holding 2 covers 3036..3059,
 is not known; the status text counts them.
 

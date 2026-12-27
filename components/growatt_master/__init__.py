@@ -9,6 +9,7 @@ from esphome.components import (
     sensor,
     switch,
     text_sensor,
+    time,
 )
 from esphome.const import (
     CONF_ACTIVE_POWER,
@@ -21,6 +22,7 @@ from esphome.const import (
     CONF_PHASE_B,
     CONF_PHASE_C,
     CONF_TEMPERATURE,
+    CONF_TIME_ID,
     CONF_VOLTAGE,
     DEVICE_CLASS_BATTERY,
     DEVICE_CLASS_CURRENT,
@@ -36,6 +38,7 @@ from esphome.const import (
     UNIT_CELSIUS,
     UNIT_HERTZ,
     UNIT_HOUR,
+    UNIT_MINUTE,
     UNIT_PERCENT,
     UNIT_SECOND,
     UNIT_VOLT,
@@ -230,7 +233,8 @@ CONF_ABSORBER = "battery_absorber"
 # Must match MODES in growatt_absorber.cpp.
 ABSORBER_MODES = ["Off", "Monitor", "Active"]
 # key -> (default, min, max, step, unit, icon), in the order of AbsorbSetting in
-# growatt_absorber.h. Append only: the position is the slot in flash.
+# growatt_absorber.h. Append only: the position is the slot in flash. None marks
+# a slot whose setting is gone; a store written before may still hold a value.
 ABSORBER_SETTINGS = {
     "max_soc": (95, 10, 100, 1, UNIT_PERCENT, "mdi:battery-high"),
     "max_grid_power": (3000, 100, 10000, 100, UNIT_WATT,
@@ -247,9 +251,11 @@ ABSORBER_SETTINGS = {
     "confirm_time": (30, 0, 600, 5, UNIT_SECOND, "mdi:timer-sand"),
     "min_run_time": (300, 0, 7200, 30, UNIT_SECOND, "mdi:timer-lock-outline"),
     "min_power": (300, 50, 10000, 50, UNIT_WATT, "mdi:solar-power"),
-    "window_start": (8, 0, 23, 1, UNIT_HOUR, "mdi:clock-start"),
-    "window_stop": (17, 0, 23, 1, UNIT_HOUR, "mdi:clock-end"),
+    "_reserved_11": None,
+    "_reserved_12": None,
     "retry_time": (900, 60, 7200, 60, UNIT_SECOND, "mdi:timer-refresh-outline"),
+    "window_margin": (5, 1, 60, 1, UNIT_MINUTE, "mdi:clock-end"),
+    "release_step": (250, 50, 5000, 50, UNIT_WATT, "mdi:stairs-down"),
 }
 
 CONF_REBALANCING = "phase_rebalancing"
@@ -1014,6 +1020,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_ABSORBER): cv.Schema(
                 {
                     cv.GenerateID(): cv.declare_id(GrowattAbsorber),
+                    # Tells whether a unit is inside its battery first window.
+                    cv.GenerateID(CONF_TIME_ID): cv.use_id(time.RealTimeClock),
                     cv.Required(CONF_MODE): select.select_schema(
                         GrowattAbsorberSelect, icon="mdi:battery-sync"
                     ),
@@ -1024,8 +1032,11 @@ CONFIG_SCHEMA = cv.All(
                         cv.Optional(k): _box_number(
                             GrowattAbsorberNumber, unit_of_measurement=u, icon=i
                         )
-                        for k, (_d, _lo, _hi, _s, u, i)
-                        in ABSORBER_SETTINGS.items()
+                        for k, (_d, _lo, _hi, _s, u, i) in (
+                            (k, v)
+                            for k, v in ABSORBER_SETTINGS.items()
+                            if v is not None
+                        )
                     },
                 }
             ),
@@ -1249,9 +1260,12 @@ async def to_code(config):
         if "status" in conf:
             ts = await text_sensor.new_text_sensor(conf["status"])
             cg.add(absorber.set_status_text_sensor(ts))
-        for field, (key, (default, lo, hi, step, _u, _i)) in enumerate(
-            ABSORBER_SETTINGS.items()
-        ):
+        clock = await cg.get_variable(conf[CONF_TIME_ID])
+        cg.add(absorber.set_clock(clock))
+        for field, (key, spec) in enumerate(ABSORBER_SETTINGS.items()):
+            if spec is None:
+                continue
+            default, lo, hi, step, _u, _i = spec
             cg.add(absorber.set_default(field, default))
             if key in conf:
                 num = await number.new_number(
