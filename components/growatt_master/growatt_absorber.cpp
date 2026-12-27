@@ -334,10 +334,24 @@ uint8_t GrowattAbsorber::rate_for_(const AbsorbUnit &u, float draw_w) const {
   return (uint8_t) (r > 100 ? 100 : r);
 }
 
+// Under battery first the output is whatever the battery leaves over, so on a
+// unit that sends nothing out the setpoint has no effect. Raised anyway, probe
+// by probe, it would be wide open when the grid first window starts. That has
+// nothing to do with absorbing, so it applies in every mode.
 bool GrowattAbsorber::holds(const GrowattInverter *inv) const {
-  for (auto &u : this->units_)
-    if (u.inv == inv)
-      return u.state != UNIT_IDLE;
+  for (auto &u : this->units_) {
+    if (u.inv != inv)
+      continue;
+    if (u.state != UNIT_IDLE)
+      return true;
+    if (!inv->get_has_battery() ||
+        inv->caps().storage_family != STORAGE_TLXH || !this->ready_(u))
+      return false;
+    float out = inv->get_grid_power(), soc = inv->get_battery_soc();
+    float stop = inv->get_setting(SET_BF_STOP_SOC);
+    return !std::isnan(out) && out < FEEDING_W && !std::isnan(soc) &&
+           soc < (stop > 0 ? stop : 100.0f) && this->battery_first_(inv, 0);
+  }
   return false;
 }
 

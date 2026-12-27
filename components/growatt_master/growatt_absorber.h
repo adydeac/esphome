@@ -119,7 +119,8 @@ class GrowattAbsorber {
   // at_once skips winding down, for when there is no grid to charge from.
   void release_all(const char *why, bool at_once = false);
 
-  // The hub must not move this unit's output: it is charging from the grid.
+  // The hub must not move this unit's output: it is charging from the grid, or
+  // its battery takes all its sun and the setpoint has nothing to act on.
   bool holds(const GrowattInverter *inv) const;
   // A small, short export the battery on that phase is already picking up.
   bool defers_export(uint8_t phase, float exported, uint32_t now) const;

@@ -909,6 +909,10 @@ Releasing lowers the charge rate by `release_step` every 8 s, or every
 restores the saved rate. After a reboot in the middle it does the same from the
 rate it reads back. Off grid skips the steps.
 
+In every mode, `Off` included, the hub leaves alone the setpoint of a TL-XH that
+sends nothing out under battery first (`holds()`): it has nothing to act on there, and raised
+probe by probe it would be wide open when the grid first window starts.
+
 Measured on a MIN 6000TL-XH, 2026-12-26 and 27, and the reason it works this way:
 
 - AC charge (3049) has no effect while a grid first window is active, at charge
